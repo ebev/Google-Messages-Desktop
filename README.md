@@ -38,6 +38,11 @@ native-feeling, and complete as a desktop citizen.
 - Native OS notifications across macOS, Windows, and Linux (including an
   unread-increase fallback when hidden) — clicking a notification unminimizes,
   unhides, and focuses the main window
+- **Pause notifications** from the tray popover (**1 hour** or **Until
+  tomorrow** at local 08:00): clears active message notifications and silences
+  incoming messages and unread-increase fallbacks until expiry or resume,
+  persisted across restarts, while still allowing the "open on another computer"
+  alert
 - **Reply from notifications:** macOS notifications carry a reply field (sent
   through the page only after the open conversation is confirmed to match,
   otherwise a "Reply not sent" notification keeps the text), a configurable

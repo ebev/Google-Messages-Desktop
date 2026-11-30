@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Pause notifications (1 hour / until tomorrow) from the tray popover:** the
+  popover footer now offers **Pause notifications** for **1 hour** or **Until
+  tomorrow** (local 08:00, or the next day at 08:00 once past 08:00). Starting a
+  pause clears currently showing message notifications and drops new message
+  notifications and unread-increase fallbacks until expiry, while still
+  allowing the "open on another computer" takeover alert. While paused, the
+  footer shows "Notifications paused · until HH:MM" and clicking it resumes
+  immediately; `paused_until` is persisted in `settings.json` so pauses survive
+  restarts.
+
 ### Fixed
 - **macOS: "Copy code" is the visible button on every code-bearing
   notification, including ones from reply-able senders.** 1.6.1 left Copy

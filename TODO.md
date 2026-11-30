@@ -1,5 +1,36 @@
 # TODO
 
+## v2.0 — Pause notifications from the tray popover
+
+- [x] **Controls & persistence:** tray popover footer offers **Pause
+  notifications** (**1 hour** or **Until tomorrow** = next local 08:00) via
+  `popover_action` (`"pause_notifications"` / `"unpause"`); while paused the
+  entry reads `"Notifications paused · until HH:MM"` and clicking resumes.
+  Stored as `paused_until: Option<i64>` (Unix-epoch seconds) in `settings.json`
+  with `#[serde(default)]` so older configs load with defaults, and preserved
+  across `set_settings` saves from the Settings window.
+- [x] **Enforcement point & takeover exception:** enforced at a single Rust
+  gate (`deliver_os_notification` → `should_suppress_notification`) right before
+  platform `send_os_notification`. While `now < paused_until`, all message
+  notifications (`NotificationKind::Conversation` and `NotificationKind::Plain`,
+  covering both direct messages and the unread-increase fallback) are dropped
+  before dispatch; expiry is automatic by timestamp comparison with no timer.
+  `NotificationKind::Takeover` ("open on another computer") is explicitly exempt
+  because it is a connection event, not a message. Starting a pause reuses
+  `clear_os_notifications` to dismiss active message notifications while leaving
+  any takeover alert alone. Unread badges, the connection watchdog, the popover
+  conversation list, and replies from already-posted notifications are
+  unaffected.
+- [ ] **Device checks:**
+  - Pause 1 hour → an incoming message produces no toast and no unread-increase
+    fallback; unread badges and popover conversation list still update.
+  - While paused, open Messages on another computer → the takeover alert still
+    fires.
+  - Footer reads `"Notifications paused · until HH:MM"`; clicking resumes and
+    subsequent messages notify again.
+  - Pause **Until tomorrow** → restart the app → pause remains active in the
+    footer and continues suppressing message notifications until local 08:00.
+
 ## v1.6.x — Popover said "Connected" while the session was open elsewhere
 
 Reported on macOS: Google's page showed its "Use here" prompt while the tray

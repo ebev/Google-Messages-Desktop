@@ -16,7 +16,7 @@ const CONVERSATIONS = [
     { title: 'Bob', snippet: 'yo', time: 'Mon', unread: false, canReply: true },
 ];
 
-async function loadPopover({ conversations = CONVERSATIONS, quickAction = '👍', connection = 'connected', os } = {}) {
+async function loadPopover({ conversations = CONVERSATIONS, quickAction = '👍', connection = 'connected', notificationsPausedUntil = null, os } = {}) {
     const calls = [];
     const dom = new JSDOM(HTML, {
         runScripts: 'dangerously',
@@ -28,7 +28,7 @@ async function loadPopover({ conversations = CONVERSATIONS, quickAction = '👍'
                 invoke(cmd, args) {
                     calls.push({ cmd, args: args === undefined ? null : JSON.parse(JSON.stringify(args)) });
                     if (cmd === 'get_popover_state') {
-                        return Promise.resolve({ conversations, quickAction, connection, theme: null });
+                        return Promise.resolve({ conversations, quickAction, connection, theme: null, notificationsPausedUntil });
                     }
                     return Promise.resolve(true);
                 },
@@ -297,4 +297,84 @@ test('an empty list says it is loading until Messages has its conversations', as
     assert.match(emptyText(), /No recent messages/);
     p.window.__gmPopoverUpdate(CONVERSATIONS);
     assert.equal(p.cards().length, 2);
+});
+
+// --- Pause notifications ---
+
+function futureLocalTimestamp(hours, minutes) {
+    const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    d.setHours(hours, minutes, 0, 0);
+    return Math.floor(d.getTime() / 1000);
+}
+
+test('footer shows "Pause notifications" when idle and sends 1h / tomorrow pause actions', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    const pauseBtn = p.document.getElementById('pauseBtn');
+    const choices = p.document.getElementById('pauseChoices');
+    assert.ok(pauseBtn, 'pause button exists in footer');
+    assert.equal(pauseBtn.querySelector('.label').textContent, 'Pause notifications');
+    assert.ok(choices.hidden, 'duration choices stay hidden until clicked');
+
+    pauseBtn.click();
+    assert.ok(!choices.hidden, 'clicking reveals duration choices');
+    const labels = [...choices.querySelectorAll('button')].map((b) => b.textContent);
+    assert.deepEqual(labels, ['1 hour', 'Until tomorrow']);
+
+    p.document.getElementById('pause1h').click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'pause_notifications',
+        text: '1h',
+    });
+    assert.ok(choices.hidden, 'choosing a duration collapses the choices');
+
+    pauseBtn.click();
+    p.document.getElementById('pauseTomorrow').click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'pause_notifications',
+        text: 'tomorrow',
+    });
+});
+
+test('footer shows "Notifications paused · until HH:MM" when paused and clicking resumes', async (t) => {
+    const until = futureLocalTimestamp(8, 30);
+    const p = await loadPopover({ notificationsPausedUntil: until });
+    t.after(p.close);
+    const pauseBtn = p.document.getElementById('pauseBtn');
+    const choices = p.document.getElementById('pauseChoices');
+    assert.equal(pauseBtn.querySelector('.label').textContent, 'Notifications paused · until 08:30');
+    assert.ok(choices.hidden);
+
+    pauseBtn.click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'unpause',
+        text: '',
+    });
+    assert.ok(choices.hidden, 'clicking while paused resumes instead of opening choices');
+});
+
+test('an expired notificationsPausedUntil timestamp renders as idle', async (t) => {
+    const past = Math.floor(Date.now() / 1000) - 60;
+    const p = await loadPopover({ notificationsPausedUntil: past });
+    t.after(p.close);
+    assert.equal(
+        p.document.getElementById('pauseBtn').querySelector('.label').textContent,
+        'Pause notifications',
+    );
+});
+
+test('__gmPopoverPausedUntil updates the footer pause state live', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    const label = () => p.document.getElementById('pauseBtn').querySelector('.label').textContent;
+    assert.equal(label(), 'Pause notifications');
+
+    p.window.__gmPopoverPausedUntil(futureLocalTimestamp(14, 5));
+    assert.equal(label(), 'Notifications paused · until 14:05');
+
+    p.window.__gmPopoverPausedUntil(null);
+    assert.equal(label(), 'Pause notifications');
 });

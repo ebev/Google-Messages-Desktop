@@ -408,6 +408,21 @@
         height: 16px;
       }
 
+      .pause-control {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .pause-btn.paused {
+        color: var(--warning);
+      }
+
+      .pause-choices {
+        display: flex;
+        gap: 6px;
+        padding: 4px 8px 6px;
+      }
+
       /* --- macOS: menu bar panel --- */
       .mac body {
         padding: 6px;
@@ -502,6 +517,16 @@
         color: var(--muted);
       }
 
+      .mac .pause-control {
+        margin-bottom: 4px;
+        padding-bottom: 4px;
+        border-bottom: 0.5px solid var(--separator);
+      }
+
+      .mac .pause-btn {
+        width: 100%;
+      }
+
       /* --- Windows 11: tray flyout --- */
       .win header {
         padding: 12px 12px 6px 16px;
@@ -578,11 +603,35 @@
 
       .win footer {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
+        gap: 6px 8px;
         padding: 6px 8px 6px 16px;
         border-top: 1px solid var(--separator);
         background: var(--footer);
+      }
+
+      .win .pause-control {
+        flex: 0 0 100%;
+        padding-bottom: 4px;
+        border-bottom: 1px solid var(--separator);
+      }
+
+      .win .pause-btn {
+        justify-content: flex-start;
+        gap: 8px;
+        width: 100%;
+        height: 28px;
+        padding: 0 6px;
+        font-size: var(--small);
+      }
+
+      .win .pause-btn .label {
+        display: inline;
+      }
+
+      .win .pause-choices {
+        padding: 4px 0 2px;
       }
 
       .win .status-bar {
@@ -656,6 +705,54 @@
         els.statusBar.setAttribute('data-conn', statusText ? '' : conn);
         els.statusBar.title = statusText ? '' : (CONNECTION_HINTS[conn] || '');
         els.useHere.hidden = connection !== 'elsewhere' || movingHere;
+      }
+
+      function isNotificationsPaused() {
+        return typeof notificationsPausedUntil === 'number' &&
+          notificationsPausedUntil * 1000 > Date.now();
+      }
+
+      function formatPauseUntil(epochSecs) {
+        const d = new Date(epochSecs * 1000);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return hh + ':' + mm;
+      }
+
+      function renderPause() {
+        if (!els.pauseBtn) return;
+        const paused = isNotificationsPaused();
+        if (paused) pauseMenuOpen = false;
+        const label = paused
+          ? 'Notifications paused · until ' + formatPauseUntil(notificationsPausedUntil)
+          : 'Pause notifications';
+        els.pauseLabel.textContent = label;
+        els.pauseBtn.classList.toggle('paused', paused);
+        els.pauseBtn.title = paused ? label + ' (click to resume)' : 'Pause notifications';
+        els.pauseBtn.setAttribute('aria-label', paused ? label + '. Click to resume' : 'Pause notifications');
+        els.pauseBtn.setAttribute('aria-expanded', paused ? 'false' : String(pauseMenuOpen));
+        els.pauseChoices.hidden = paused || !pauseMenuOpen;
+      }
+
+      function handlePauseClick() {
+        if (isNotificationsPaused()) {
+          invoke('popover_action', { title: '', action: 'unpause', text: '' })
+            .then(function () { refresh(); })
+            .catch(function () {});
+          return;
+        }
+        pauseMenuOpen = !pauseMenuOpen;
+        renderPause();
+        reportHeight();
+      }
+
+      function choosePauseDuration(duration) {
+        pauseMenuOpen = false;
+        renderPause();
+        reportHeight();
+        invoke('popover_action', { title: '', action: 'pause_notifications', text: duration })
+          .then(function () { refresh(); })
+          .catch(function () {});
       }
 
       function element(tag, className, text) {
@@ -794,6 +891,7 @@
         els.list.textContent = '';
         els.input = null;
         renderStatus();
+        renderPause();
         if (!conversations.length) {
           els.list.appendChild(buildEmptyState());
           reportHeight();
@@ -930,6 +1028,9 @@
           quickAction = state.quickAction || '';
           theme = state.theme || 'system';
           connection = state.connection || '';
+          notificationsPausedUntil = typeof state.notificationsPausedUntil === 'number'
+            ? state.notificationsPausedUntil
+            : null;
           applyScheme();
           conversations = Array.isArray(state.conversations) ? state.conversations : [];
           loaded = true;
@@ -946,6 +1047,12 @@
       function handleKeydown(e) {
         if (e.key === 'Escape') {
           e.preventDefault();
+          if (pauseMenuOpen) {
+            pauseMenuOpen = false;
+            renderPause();
+            reportHeight();
+            return;
+          }
           invoke('hide_popover').catch(function () {});
         } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
@@ -975,7 +1082,15 @@
         render();
       };
 
+      window.__gmPopoverPausedUntil = function (until) {
+        notificationsPausedUntil = typeof until === 'number' ? until : null;
+        if (isNotificationsPaused()) pauseMenuOpen = false;
+        renderPause();
+        reportHeight();
+      };
+
       window.__gmPopoverShown = function () {
+        pauseMenuOpen = false;
         if (!pending && !movingHere) setStatus('', '');
         refresh().then(focusReply);
       };
@@ -1001,10 +1116,19 @@
         els.status = document.getElementById('status');
         els.statusBar = document.getElementById('statusBar');
         els.useHere = document.getElementById('useHere');
+        els.pauseBtn = document.getElementById('pauseBtn');
+        els.pauseLabel = els.pauseBtn.querySelector('.label');
+        els.pauseChoices = document.getElementById('pauseChoices');
         // A menu bar panel shows the connection by its title, with the
         // footer as menu items; the Windows flyout keeps it in the footer.
         if (LOOK === 'mac') document.querySelector('header').appendChild(els.statusBar);
         els.useHere.addEventListener('click', useHere);
+        els.pauseBtn.addEventListener('click', handlePauseClick);
+        els.pauseChoices.querySelectorAll('button[data-duration]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            choosePauseDuration(btn.getAttribute('data-duration'));
+          });
+        });
         [['openApp', 'show'], ['settingsBtn', 'settings'], ['quitBtn', 'quit']].forEach(function (pair) {
           document.getElementById(pair[0]).addEventListener('click', function () { footerAction(pair[1]); });
         });
@@ -1067,6 +1191,9 @@
       let statusText = '';
       let statusKind = '';
       let statusTimer = null;
+      // Unix-epoch seconds until which message notifications are paused, or null.
+      let notificationsPausedUntil = null;
+      let pauseMenuOpen = false;
 
       // --- Startup ---
       document.documentElement.classList.add(LOOK);
@@ -1080,6 +1207,18 @@
     </header>
     <main id="list"></main>
     <footer>
+      <div id="pauseControl" class="pause-control">
+        <button id="pauseBtn" class="menu-item pause-btn" type="button" title="Pause notifications" aria-label="Pause notifications" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2zm-3.5-6.2-2.8 3.4h2.8V15h-5v-1.8l2.8-3.4H9.5V8h5v1.8z" />
+          </svg>
+          <span class="label">Pause notifications</span>
+        </button>
+        <div id="pauseChoices" class="pause-choices" hidden>
+          <button id="pause1h" class="btn pause-choice" type="button" data-duration="1h">1 hour</button>
+          <button id="pauseTomorrow" class="btn pause-choice" type="button" data-duration="tomorrow">Until tomorrow</button>
+        </div>
+      </div>
       <div id="statusBar" class="status-bar" data-conn="">
         <span class="conn-dot" aria-hidden="true"></span>
         <span id="status" role="status"></span>

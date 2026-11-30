@@ -100,6 +100,11 @@ const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(400);
 // Minimum gap between watchdog-triggered reloads so auto-reload can never loop.
 const AUTO_RELOAD_COOLDOWN_SECS: u64 = 120;
 
+// Notification pause durations and local morning boundary (08:00).
+const PAUSE_ONE_HOUR_SECS: i64 = 3_600;
+const PAUSE_MORNING_HOUR_SECS: i64 = 8 * 3_600;
+const SECS_PER_DAY: i64 = 86_400;
+
 // What a Windows toast reports back when it is clicked: `launch` for the body,
 // and each button's `arguments`. The reply text arrives under the input's id.
 #[cfg(any(windows, test))]
@@ -167,6 +172,9 @@ static ZOOM_PERCENT: AtomicU32 = AtomicU32::new(100);
 static SHOW_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
 static BACKGROUND_KEEP_ALIVE: AtomicBool = AtomicBool::new(true);
 static TRAY_POPOVER: AtomicBool = AtomicBool::new(true);
+// Unix-epoch seconds until which message notifications are paused (mirrored
+// from Settings::paused_until); None = not paused.
+static NOTIFICATIONS_PAUSED_UNTIL: Mutex<Option<i64>> = Mutex::new(None);
 // True when "Google Messages is open on another computer" is active and the
 // user hasn't switched the session back here; while true, background keep-alive
 // and auto-refresh are paused so the OS can sleep the app normally.
@@ -248,6 +256,9 @@ struct PopoverState {
     connection: String,
     quick_action: String,
     theme: Option<String>,
+    // Unix-epoch seconds until which message notifications are paused, or
+    // None when not paused (or already expired).
+    notifications_paused_until: Option<i64>,
 }
 
 // A rectangle in physical pixels.
@@ -312,6 +323,8 @@ struct Settings {
     main_window_size: Option<WindowSize>,
     /// Mirrored copy of the autostart plugin state so the settings page can show it.
     launch_at_login: bool,
+    /// Unix-epoch seconds until which message notifications are paused; None = not paused.
+    paused_until: Option<i64>,
 }
 
 impl Default for Settings {
@@ -329,6 +342,7 @@ impl Default for Settings {
             quick_action: DEFAULT_QUICK_ACTION.to_string(),
             main_window_size: None,
             launch_at_login: false,
+            paused_until: None,
         }
     }
 }
@@ -368,6 +382,171 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn now_epoch_secs_i64() -> i64 {
+    now_epoch_secs().min(i64::MAX as u64) as i64
+}
+
+fn current_paused_until() -> Option<i64> {
+    NOTIFICATIONS_PAUSED_UNTIL.lock().ok().and_then(|g| *g)
+}
+
+fn set_paused_until_state(until: Option<i64>) {
+    if let Ok(mut guard) = NOTIFICATIONS_PAUSED_UNTIL.lock() {
+        *guard = until;
+    }
+}
+
+fn pause_until_1h(now_secs: i64) -> i64 {
+    now_secs.saturating_add(PAUSE_ONE_HOUR_SECS)
+}
+
+// Computes the Unix-epoch timestamp for the next local 08:00 given UTC epoch
+// seconds and the local UTC offset in seconds (local - UTC). Before local
+// 08:00 this is today at 08:00; at or after 08:00 it is tomorrow at 08:00.
+fn pause_until_tomorrow_8am(now_secs: i64, utc_offset_secs: i64) -> i64 {
+    let local_secs = now_secs.saturating_add(utc_offset_secs);
+    let sec_of_day = local_secs.rem_euclid(SECS_PER_DAY);
+    let local_midnight = local_secs - sec_of_day;
+    let target_local = if sec_of_day < PAUSE_MORNING_HOUR_SECS {
+        local_midnight + PAUSE_MORNING_HOUR_SECS
+    } else {
+        local_midnight + SECS_PER_DAY + PAUSE_MORNING_HOUR_SECS
+    };
+    target_local - utc_offset_secs
+}
+
+fn is_paused(paused_until: Option<i64>, now_secs: i64) -> bool {
+    paused_until.is_some_and(|until| now_secs < until)
+}
+
+fn active_paused_until(paused_until: Option<i64>, now_secs: i64) -> Option<i64> {
+    paused_until.filter(|&until| is_paused(Some(until), now_secs))
+}
+
+// Returns true when a notification of `kind` must be dropped because message
+// notifications are paused. Takeover ("open on another computer") is a
+// connection event, not a message, so it is never suppressed by a pause.
+fn should_suppress_notification(
+    kind: &NotificationKind,
+    paused_until: Option<i64>,
+    now_secs: i64,
+) -> bool {
+    *kind != NotificationKind::Takeover && is_paused(paused_until, now_secs)
+}
+
+fn pause_until_for_duration(
+    duration: &str,
+    now_secs: i64,
+    utc_offset_secs: i64,
+) -> Option<i64> {
+    match duration {
+        "1h" => Some(pause_until_1h(now_secs)),
+        "tomorrow" => Some(pause_until_tomorrow_8am(now_secs, utc_offset_secs)),
+        _ => None,
+    }
+}
+
+fn tm_offset_secs(local: (i32, i32, i32, i32, i32), utc: (i32, i32, i32, i32, i32)) -> i64 {
+    let day_diff = if local.0 != utc.0 {
+        if local.0 > utc.0 { 1 } else { -1 }
+    } else {
+        local.1 - utc.1
+    };
+    i64::from(day_diff) * SECS_PER_DAY
+        + i64::from(local.2 - utc.2) * 3_600
+        + i64::from(local.3 - utc.3) * 60
+        + i64::from(local.4 - utc.4)
+}
+
+// Local UTC offset (local - UTC, in seconds) at `epoch_secs`, queried via the
+// platform C library so no extra date/time crate is required.
+#[cfg(unix)]
+fn local_utc_offset_secs(epoch_secs: i64) -> i64 {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+        fn gmtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let t = epoch_secs as c_long;
+    let mut local = std::mem::MaybeUninit::<Tm>::zeroed();
+    let mut utc = std::mem::MaybeUninit::<Tm>::zeroed();
+    unsafe {
+        if localtime_r(&t, local.as_mut_ptr()).is_null()
+            || gmtime_r(&t, utc.as_mut_ptr()).is_null()
+        {
+            return 0;
+        }
+        let local = local.assume_init();
+        let utc = utc.assume_init();
+        tm_offset_secs(
+            (local.tm_year, local.tm_yday, local.tm_hour, local.tm_min, local.tm_sec),
+            (utc.tm_year, utc.tm_yday, utc.tm_hour, utc.tm_min, utc.tm_sec),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn local_utc_offset_secs(epoch_secs: i64) -> i64 {
+    use std::ffi::c_int;
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+    }
+    extern "C" {
+        fn _localtime64_s(result: *mut Tm, timep: *const i64) -> c_int;
+        fn _gmtime64_s(result: *mut Tm, timep: *const i64) -> c_int;
+    }
+    let mut local = std::mem::MaybeUninit::<Tm>::zeroed();
+    let mut utc = std::mem::MaybeUninit::<Tm>::zeroed();
+    unsafe {
+        if _localtime64_s(local.as_mut_ptr(), &epoch_secs) != 0
+            || _gmtime64_s(utc.as_mut_ptr(), &epoch_secs) != 0
+        {
+            return 0;
+        }
+        let local = local.assume_init();
+        let utc = utc.assume_init();
+        tm_offset_secs(
+            (local.tm_year, local.tm_yday, local.tm_hour, local.tm_min, local.tm_sec),
+            (utc.tm_year, utc.tm_yday, utc.tm_hour, utc.tm_min, utc.tm_sec),
+        )
+    }
+}
+
+fn resolve_pause_duration_local(duration: &str, now_secs: i64) -> Option<i64> {
+    let now_offset = local_utc_offset_secs(now_secs);
+    let until = pause_until_for_duration(duration, now_secs, now_offset)?;
+    if duration == "tomorrow" {
+        let target_offset = local_utc_offset_secs(until);
+        if target_offset != now_offset {
+            return Some(until + now_offset - target_offset);
+        }
+    }
+    Some(until)
 }
 
 // Unread count as shown in badges and tooltips ("1".."99", then "99+").
@@ -434,6 +613,7 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
     SHOW_NOTIFICATIONS.store(settings.show_notifications, Ordering::Relaxed);
     BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
     TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
+    set_paused_until_state(settings.paused_until);
     sync_os_keep_alive(app);
 }
 
@@ -801,6 +981,23 @@ fn start_background_listener(app: tauri::AppHandle) {
 // Each platform provides `send_os_notification`, `close_os_notification` and
 // `clear_os_notifications`. macOS: `macos_native` (imported above). Linux:
 // D-Bus via notify-rust. Windows: native toasts in `windows_native`.
+
+// Single gate before dispatching to the platform notification backend: drops
+// message notifications (including unread-increase fallbacks) while paused,
+// while letting the takeover ("open on another computer") alert through.
+fn deliver_os_notification(
+    app: &tauri::AppHandle,
+    id: String,
+    title: String,
+    body: String,
+    kind: NotificationKind,
+) {
+    if should_suppress_notification(&kind, current_paused_until(), now_epoch_secs_i64()) {
+        ipc_log!("notification suppressed while paused: id={id}");
+        return;
+    }
+    send_os_notification(app, id, title, body, kind);
+}
 
 // Finds a verification code in a message body, for the "Copy code" button.
 // The body is split into tokens: runs of letters and digits, where a single
@@ -1975,9 +2172,20 @@ fn push_connection_state(app: &tauri::AppHandle) {
     }
 }
 
+// Tells the popover, if it exists, the current notifications pause deadline.
+fn push_paused_until(app: &tauri::AppHandle, until: Option<i64>) {
+    if let Ok(json) = serde_json::to_string(&until) {
+        eval_in_popover(
+            app,
+            &format!("window.__gmPopoverPausedUntil && window.__gmPopoverPausedUntil({json});"),
+        );
+    }
+}
+
 #[tauri::command]
 fn get_popover_state(app: tauri::AppHandle) -> PopoverState {
     let settings = load_settings(&app);
+    let paused_until = active_paused_until(settings.paused_until, now_epoch_secs_i64());
     PopoverState {
         conversations: RECENT_CONVERSATIONS
             .lock()
@@ -1986,13 +2194,15 @@ fn get_popover_state(app: tauri::AppHandle) -> PopoverState {
         connection: current_connection_state(),
         quick_action: settings.quick_action,
         theme: settings.theme,
+        notifications_paused_until: paused_until,
     }
 }
 
 // Something chosen in the popover: "reply" (with text), "read" or "open" a
 // conversation, or "use_here" to move the session from another computer to
 // this app, which the page carries out and reports on through
-// popover_action_done; or "show" the main window, open "settings", or
+// popover_action_done; "pause_notifications" (duration in text: "1h" or
+// "tomorrow") or "unpause"; or "show" the main window, open "settings", or
 // "quit". Returns false for an unknown action.
 #[tauri::command]
 fn popover_action(app: tauri::AppHandle, title: String, action: String, text: String) -> bool {
@@ -2013,6 +2223,28 @@ fn popover_action(app: tauri::AppHandle, title: String, action: String, text: St
         }
         "quit" => {
             quit_app(&app);
+            return true;
+        }
+        "pause_notifications" => {
+            let Some(until) = resolve_pause_duration_local(&text, now_epoch_secs_i64()) else {
+                return false;
+            };
+            let mut settings = load_settings(&app);
+            settings.paused_until = Some(until);
+            save_settings(&app, &settings);
+            set_paused_until_state(Some(until));
+            // Clear currently showing message notifications; leaves the
+            // takeover notification untouched.
+            clear_os_notifications(&app);
+            push_paused_until(&app, Some(until));
+            return true;
+        }
+        "unpause" => {
+            let mut settings = load_settings(&app);
+            settings.paused_until = None;
+            save_settings(&app, &settings);
+            set_paused_until_state(None);
+            push_paused_until(&app, None);
             return true;
         }
         _ => return false,
@@ -2081,9 +2313,12 @@ fn get_settings(app: tauri::AppHandle) -> Settings {
 
 #[tauri::command]
 fn set_settings(app: tauri::AppHandle, mut settings: Settings) {
-    // The settings page doesn't manage window geometry, so its payload always
-    // carries the field's default — keep the stored value instead of wiping it.
-    settings.main_window_size = load_settings(&app).main_window_size;
+    // The settings page doesn't manage window geometry or notification pause,
+    // so its payload carries their defaults — keep the stored values instead
+    // of wiping them.
+    let stored = load_settings(&app);
+    settings.main_window_size = stored.main_window_size;
+    settings.paused_until = stored.paused_until;
     // Never persist a start URL the main window could not load.
     settings.start_url = settings
         .start_url
@@ -2217,7 +2452,7 @@ fn set_session_yielded(app: tauri::AppHandle, yielded: bool) {
                 w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false)
             });
             if !main_focused && SHOW_NOTIFICATIONS.load(Ordering::Relaxed) {
-                send_os_notification(
+                deliver_os_notification(
                     &app,
                     TAKEOVER_NOTIFICATION_ID.to_string(),
                     format!("{APP_NAME} is open on another computer"),
@@ -2255,7 +2490,7 @@ fn send_native_notification(
     } else {
         NotificationKind::Plain
     };
-    send_os_notification(&app, id, title, body, kind);
+    deliver_os_notification(&app, id, title, body, kind);
 }
 
 #[tauri::command]
@@ -2440,6 +2675,7 @@ pub fn run() {
             SHOW_NOTIFICATIONS.store(settings.show_notifications, Ordering::Relaxed);
             BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
             TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
+            set_paused_until_state(settings.paused_until);
             #[cfg(target_os = "macos")]
             macos_native::init_notifications(&handle);
             #[cfg(windows)]
@@ -3293,6 +3529,7 @@ mod tests {
         assert!(settings.main_window_size.is_none());
         assert_eq!(settings.quick_action, DEFAULT_QUICK_ACTION);
         assert!(settings.tray_popover);
+        assert!(settings.paused_until.is_none());
     }
 
     const WORK: PxRect = PxRect {
@@ -3726,5 +3963,151 @@ mod tests {
     fn takeover_notification_ids_are_recognized() {
         assert!(is_takeover_notification(TAKEOVER_NOTIFICATION_ID));
         assert!(!is_takeover_notification("gm-conv-Alice"));
+    }
+
+    #[test]
+    fn pause_until_1h_adds_3600_seconds() {
+        assert_eq!(pause_until_1h(1_700_000_000), 1_700_003_600);
+        assert_eq!(pause_until_1h(0), 3600);
+    }
+
+    #[test]
+    fn pause_until_tomorrow_8am_handles_before_and_after_0800() {
+        // 2026-11-30 00:00:00 UTC (exact midnight: 20787 * 86400).
+        let day0: i64 = 20_787 * 86_400;
+        let h = 3_600;
+        let m = 60;
+
+        // UTC (offset 0): before 08:00 -> same day 08:00.
+        assert_eq!(pause_until_tomorrow_8am(day0 + 7 * h + 30 * m, 0), day0 + 8 * h);
+        assert_eq!(pause_until_tomorrow_8am(day0 + 8 * h - 1, 0), day0 + 8 * h);
+        // At or after 08:00 -> next day 08:00.
+        assert_eq!(pause_until_tomorrow_8am(day0 + 8 * h, 0), day0 + 86_400 + 8 * h);
+        assert_eq!(
+            pause_until_tomorrow_8am(day0 + 17 * h + 45 * m, 0),
+            day0 + 86_400 + 8 * h
+        );
+
+        // Negative UTC offset (UTC-6 = -21600):
+        // Local 23:00 on day0 (UTC 05:00 on day1) -> next local day 08:00 (+9h).
+        let utc_minus_6 = -6 * h;
+        let local_2300 = day0 + 23 * h - utc_minus_6;
+        assert_eq!(
+            pause_until_tomorrow_8am(local_2300, utc_minus_6),
+            local_2300 + 9 * h
+        );
+        // Local 02:00 on day1 -> same local day 08:00 (+6h).
+        let local_0200 = day0 + 86_400 + 2 * h - utc_minus_6;
+        assert_eq!(
+            pause_until_tomorrow_8am(local_0200, utc_minus_6),
+            local_0200 + 6 * h
+        );
+
+        // Positive UTC offset (UTC+9 = +32400):
+        // Local 06:00 -> same local day 08:00 (+2h).
+        let utc_plus_9 = 9 * h;
+        let local_0600 = day0 + 6 * h - utc_plus_9;
+        assert_eq!(
+            pause_until_tomorrow_8am(local_0600, utc_plus_9),
+            local_0600 + 2 * h
+        );
+        // Local 10:00 -> next local day 08:00 (+22h).
+        let local_1000 = day0 + 10 * h - utc_plus_9;
+        assert_eq!(
+            pause_until_tomorrow_8am(local_1000, utc_plus_9),
+            local_1000 + 22 * h
+        );
+    }
+
+    #[test]
+    fn is_paused_checks_now_against_paused_until() {
+        assert!(!is_paused(None, 1_000));
+        assert!(is_paused(Some(2_000), 1_999));
+        assert!(!is_paused(Some(2_000), 2_000));
+        assert!(!is_paused(Some(2_000), 2_001));
+    }
+
+    #[test]
+    fn notification_gate_suppresses_messages_when_paused_but_allows_takeover_and_expired() {
+        let conv = NotificationKind::Conversation {
+            quick_action: Some("👍".to_string()),
+        };
+        let plain = NotificationKind::Plain;
+        let takeover = NotificationKind::Takeover;
+
+        // While paused (now < paused_until): message & fallback suppressed, takeover allowed.
+        assert!(should_suppress_notification(&conv, Some(2_000), 1_500));
+        assert!(should_suppress_notification(&plain, Some(2_000), 1_500));
+        assert!(!should_suppress_notification(&takeover, Some(2_000), 1_500));
+
+        // Expired (now >= paused_until): nothing suppressed.
+        assert!(!should_suppress_notification(&conv, Some(2_000), 2_000));
+        assert!(!should_suppress_notification(&plain, Some(2_000), 2_000));
+        assert!(!should_suppress_notification(&takeover, Some(2_000), 2_000));
+        assert!(!should_suppress_notification(&conv, Some(2_000), 2_500));
+
+        // Not paused: nothing suppressed.
+        assert!(!should_suppress_notification(&conv, None, 1_500));
+        assert!(!should_suppress_notification(&plain, None, 1_500));
+        assert!(!should_suppress_notification(&takeover, None, 1_500));
+    }
+
+    #[test]
+    fn active_paused_until_and_duration_helper() {
+        let day0: i64 = 20_787 * 86_400;
+        assert_eq!(active_paused_until(Some(2_000), 1_500), Some(2_000));
+        assert_eq!(active_paused_until(Some(2_000), 2_000), None);
+        assert_eq!(active_paused_until(None, 1_500), None);
+
+        assert_eq!(
+            pause_until_for_duration("1h", day0 + 3600, 0),
+            Some(day0 + 7200)
+        );
+        assert_eq!(
+            pause_until_for_duration("tomorrow", day0 + 3600, 0),
+            Some(day0 + 8 * 3600)
+        );
+        assert_eq!(pause_until_for_duration("invalid", day0, 0), None);
+    }
+
+    #[test]
+    fn settings_round_trip_preserves_paused_until_and_defaults_when_missing() {
+        let legacy: Settings = serde_json::from_str(r#"{"start_in_tray": false}"#).unwrap();
+        assert_eq!(legacy.paused_until, None);
+
+        let paused = Settings {
+            paused_until: Some(1_800_000_000),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&paused).unwrap();
+        let decoded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.paused_until, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn tm_offset_handles_year_boundaries_and_fractional_timezones() {
+        // Same day, UTC-6.
+        assert_eq!(
+            tm_offset_secs((126, 333, 17, 0, 0), (126, 333, 23, 0, 0)),
+            -6 * 3_600
+        );
+        // Year boundary, UTC-6: local Dec 31 20:00 vs UTC Jan 1 02:00.
+        assert_eq!(
+            tm_offset_secs((126, 364, 20, 0, 0), (127, 0, 2, 0, 0)),
+            -6 * 3_600
+        );
+        // Year boundary, UTC+14: local Jan 1 02:00 vs UTC Dec 31 12:00.
+        assert_eq!(
+            tm_offset_secs((127, 0, 2, 0, 0), (126, 364, 12, 0, 0)),
+            14 * 3_600
+        );
+        // Fractional offset, UTC+5:30 across midnight.
+        assert_eq!(
+            tm_offset_secs((126, 334, 1, 30, 0), (126, 333, 20, 0, 0)),
+            5 * 3_600 + 30 * 60
+        );
+        // Platform lookup produces a plausible offset within [-12h, +14h].
+        let offset = local_utc_offset_secs(now_epoch_secs_i64());
+        assert!((-12 * 3_600..=14 * 3_600).contains(&offset), "offset={offset}");
     }
 }
