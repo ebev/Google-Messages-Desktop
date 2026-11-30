@@ -812,54 +812,6 @@ fn start_background_listener(app: tauri::AppHandle) {
 //     ("G-123456").
 // The code returned is the digits only ("G-123456" gives "123456"): that is
 // what sign-in forms take. The first code in the body wins.
-// Where "Copy code" goes on a macOS notification.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, PartialEq)]
-enum CopyCodePlacement {
-    // The notification's one visible action button.
-    Primary(String),
-    // The supplemental-action menu next to the action button.
-    Menu(String),
-}
-
-// Decides where "Copy code" goes on a macOS notification. NSUserNotification
-// shows one action button, and a reply field takes that button's place, so
-// the copy button can be the visible button only on notifications without a
-// reply field; with one, it stays in the menu. The takeover notification's
-// button is Switch Here and never changes. Used both when building the
-// notification and when it is pressed, so the two always agree.
-#[cfg(any(target_os = "macos", test))]
-fn mac_copy_code_placement(
-    is_takeover: bool,
-    has_reply_button: bool,
-    body: &str,
-) -> Option<CopyCodePlacement> {
-    if is_takeover {
-        return None;
-    }
-    let code = verification_code(body)?;
-    Some(if has_reply_button {
-        CopyCodePlacement::Menu(code)
-    } else {
-        CopyCodePlacement::Primary(code)
-    })
-}
-
-// What pressing a macOS notification's action button does: copy the code
-// when the button is "Copy code", otherwise nothing here (the caller then
-// opens the window, as before).
-#[cfg(any(target_os = "macos", test))]
-fn mac_action_button_action(
-    is_takeover: bool,
-    has_reply_button: bool,
-    body: &str,
-) -> Option<NotificationAction> {
-    match mac_copy_code_placement(is_takeover, has_reply_button, body)? {
-        CopyCodePlacement::Primary(code) => Some(NotificationAction::CopyCode(code)),
-        CopyCodePlacement::Menu(_) => None,
-    }
-}
-
 fn verification_code(body: &str) -> Option<String> {
     let chars: Vec<char> = body.chars().collect();
     let joins = |i: usize| {
@@ -893,6 +845,80 @@ fn verification_code(body: &str) -> Option<String> {
         }
     }
     None
+}
+
+// The visible buttons of a macOS notification. NSUserNotification has one
+// slot that holds either the action button or the inline reply field, never
+// both, so a notification that shows "Copy code" has no reply field.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq)]
+struct MacNotificationButtons {
+    // Title of the action button. `None` leaves the framework default alone,
+    // as the Plain notification has always been sent.
+    action_button: Option<&'static str>,
+    // Title of the other (dismiss) button next to it, when it is set.
+    other_button: Option<&'static str>,
+    // Whether the notification has a text field to reply in place.
+    reply_field: bool,
+}
+
+// Decides a macOS notification's buttons from its kind and body (owner
+// decision 2026-11-30): any message notification whose body carries a code
+// shows "Copy code" as its action button, reply-able sender or not. That
+// notification gives up its reply field, because the field shares the
+// button's slot; clicking the body still opens the chat, so a reply is one
+// tap away. A conversation without a code keeps its reply field, Plain is
+// unchanged, and the takeover notification is always Switch Here / No. The
+// supplemental menu (quick action, Mark as Read) is not decided here.
+#[cfg(any(target_os = "macos", test))]
+fn mac_notification_buttons(kind: &NotificationKind, body: &str) -> MacNotificationButtons {
+    let is_takeover = *kind == NotificationKind::Takeover;
+    if mac_copy_code(is_takeover, body).is_some() {
+        return MacNotificationButtons {
+            action_button: Some(COPY_CODE_LABEL),
+            other_button: None,
+            reply_field: false,
+        };
+    }
+    match kind {
+        NotificationKind::Takeover => MacNotificationButtons {
+            action_button: Some("Switch Here"),
+            other_button: Some("No"),
+            reply_field: false,
+        },
+        NotificationKind::Conversation { .. } => MacNotificationButtons {
+            action_button: None,
+            other_button: None,
+            reply_field: true,
+        },
+        NotificationKind::Plain => MacNotificationButtons {
+            action_button: None,
+            other_button: None,
+            reply_field: false,
+        },
+    }
+}
+
+// The code a macOS notification's action button copies, when that button is
+// "Copy code": the first code in the body of any message notification. The
+// takeover notification's button is Switch Here whatever its text says. Used
+// both when building the notification (`mac_notification_buttons`) and when
+// its button is pressed (`mac_action_button_action`), so the two always
+// agree.
+#[cfg(any(target_os = "macos", test))]
+fn mac_copy_code(is_takeover: bool, body: &str) -> Option<String> {
+    if is_takeover {
+        return None;
+    }
+    verification_code(body)
+}
+
+// What pressing a macOS notification's action button does: copy the code
+// when the button is "Copy code", otherwise nothing here (the caller then
+// opens the window, as before).
+#[cfg(any(target_os = "macos", test))]
+fn mac_action_button_action(is_takeover: bool, body: &str) -> Option<NotificationAction> {
+    mac_copy_code(is_takeover, body).map(NotificationAction::CopyCode)
 }
 
 #[cfg(target_os = "linux")]
@@ -2496,8 +2522,6 @@ mod macos_native {
     // needs no lookup of what was configured when the notification was sent.
     const QUICK_ACTION_PREFIX: &str = "gm-quick:";
     const MARK_READ_ACTION_ID: &str = "gm-read";
-    // "Copy code" carries the code after the prefix, like the quick action.
-    const COPY_CODE_PREFIX: &str = "gm-copycode:";
 
     struct GmNotificationDelegateIvars {
         app: tauri::AppHandle,
@@ -2545,19 +2569,16 @@ mod macos_native {
                 let is_takeover = crate::is_takeover_notification(&id);
                 // The action button may be "Copy code". The code is found
                 // again in the notification's own text rather than kept in
-                // DELIVERED_NOTIFS: the delivered object carries its body
-                // and reply-field flag, and the same helper that placed the
-                // button decides, so the two cannot disagree.
+                // DELIVERED_NOTIFS: the delivered object carries its body,
+                // and the same helper that placed the button
+                // (`mac_copy_code`) decides, so the two cannot disagree.
+                // Copying returns here, so the window never opens for it.
                 if activation == NSUserNotificationActivationType::ActionButtonClicked {
                     let body = notification
                         .informativeText()
                         .map(|s| s.to_string())
                         .unwrap_or_default();
-                    if let Some(action) = crate::mac_action_button_action(
-                        is_takeover,
-                        notification.hasReplyButton(),
-                        &body,
-                    ) {
+                    if let Some(action) = crate::mac_action_button_action(is_takeover, &body) {
                         let title = notification
                             .title()
                             .map(|s| s.to_string())
@@ -2606,8 +2627,6 @@ mod macos_native {
                 Some(NotificationAction::Reply(emoji.to_string()))
             } else if action_id == MARK_READ_ACTION_ID {
                 Some(NotificationAction::MarkRead)
-            } else if let Some(code) = action_id.strip_prefix(COPY_CODE_PREFIX) {
-                Some(NotificationAction::CopyCode(code.to_string()))
             } else {
                 None
             }
@@ -2699,42 +2718,35 @@ mod macos_native {
                 unsafe {
                     notif.setSoundName(Some(NSUserNotificationDefaultSoundName));
                 }
-                match &kind {
-                    NotificationKind::Takeover => {
-                        notif.setHasActionButton(true);
-                        notif.setActionButtonTitle(ns_string!("Switch Here"));
-                        notif.setOtherButtonTitle(ns_string!("No"));
+                // The visible buttons: Switch Here / No, "Copy code" when
+                // the body has a code (pressing it is routed by
+                // `mac_action_button_action` in `did_activate`), or the
+                // reply field. A notification showing Copy code has no reply
+                // field: the two share one slot.
+                let buttons = crate::mac_notification_buttons(&kind, &body);
+                if let Some(label) = buttons.action_button {
+                    notif.setHasActionButton(true);
+                    notif.setActionButtonTitle(&NSString::from_str(label));
+                }
+                if let Some(label) = buttons.other_button {
+                    notif.setOtherButtonTitle(&NSString::from_str(label));
+                }
+                if buttons.reply_field {
+                    notif.setHasReplyButton(true);
+                    notif.setResponsePlaceholder(Some(ns_string!("Reply…")));
+                }
+                // A conversation's extra buttons, in the menu next to the
+                // action button, whichever that button is.
+                if let NotificationKind::Conversation { quick_action } = &kind {
+                    let mut actions = Vec::new();
+                    if let Some(emoji) = quick_action {
+                        actions.push(notification_action(
+                            &format!("{QUICK_ACTION_PREFIX}{emoji}"),
+                            &format!("Send {emoji}"),
+                        ));
                     }
-                    NotificationKind::Conversation { quick_action } => {
-                        // A text field to reply in place, plus extra buttons.
-                        notif.setHasReplyButton(true);
-                        notif.setResponsePlaceholder(Some(ns_string!("Reply…")));
-                        let mut actions = Vec::new();
-                        if let Some(emoji) = quick_action {
-                            actions.push(notification_action(
-                                &format!("{QUICK_ACTION_PREFIX}{emoji}"),
-                                &format!("Send {emoji}"),
-                            ));
-                        }
-                        actions.push(notification_action(MARK_READ_ACTION_ID, "Mark as Read"));
-                        if let Some(crate::CopyCodePlacement::Menu(code)) =
-                            crate::mac_copy_code_placement(false, true, &body)
-                        {
-                            actions.push(copy_code_action(&code));
-                        }
-                        notif.setAdditionalActions(Some(&NSArray::from_retained_slice(&actions)));
-                    }
-                    NotificationKind::Plain => {
-                        // The action button itself becomes "Copy code", with
-                        // no menu. Pressing it is routed by
-                        // `mac_action_button_action` in `did_activate`.
-                        if let Some(crate::CopyCodePlacement::Primary(_)) =
-                            crate::mac_copy_code_placement(false, false, &body)
-                        {
-                            notif.setHasActionButton(true);
-                            notif.setActionButtonTitle(&NSString::from_str(crate::COPY_CODE_LABEL));
-                        }
-                    }
+                    actions.push(notification_action(MARK_READ_ACTION_ID, "Mark as Read"));
+                    notif.setAdditionalActions(Some(&NSArray::from_retained_slice(&actions)));
                 }
                 center.deliverNotification(&notif);
                 DELIVERED_NOTIFS.with(|slot| {
@@ -2742,11 +2754,6 @@ mod macos_native {
                 });
             }
         });
-    }
-
-    #[allow(deprecated)]
-    fn copy_code_action(code: &str) -> Retained<NSUserNotificationAction> {
-        notification_action(&format!("{COPY_CODE_PREFIX}{code}"), crate::COPY_CODE_LABEL)
     }
 
     #[allow(deprecated)]
@@ -3491,38 +3498,139 @@ mod tests {
         );
     }
 
+    // A reply-able sender: the conversation notification, with its quick
+    // action configured.
+    fn mac_conversation() -> NotificationKind {
+        NotificationKind::Conversation {
+            quick_action: Some("👍".to_string()),
+        }
+    }
+
     #[test]
-    fn mac_copy_code_is_the_primary_button_when_the_slot_is_free() {
+    fn mac_copy_code_is_the_action_button_on_every_code_bearing_notification() {
+        let copy_code = MacNotificationButtons {
+            action_button: Some("Copy code"),
+            other_button: None,
+            reply_field: false,
+        };
+        // Owner decision 2026-11-30: a reply-able sender's code shows Copy
+        // code as the visible button too. That notification has no reply
+        // field, because the field and the button share one slot.
         assert_eq!(
-            mac_copy_code_placement(false, false, "G-482913 is your code"),
-            Some(CopyCodePlacement::Primary("482913".to_string()))
+            mac_notification_buttons(&mac_conversation(), "Your code is 1234"),
+            copy_code
         );
-        // A reply field takes the action button's place, so the copy button
-        // stays in the menu rather than replacing Reply.
         assert_eq!(
-            mac_copy_code_placement(false, true, "Your code is 1234"),
-            Some(CopyCodePlacement::Menu("1234".to_string()))
+            mac_notification_buttons(&NotificationKind::Plain, "G-482913 is your code"),
+            copy_code
+        );
+        // The code the button carries is the one `verification_code` finds.
+        assert_eq!(
+            mac_copy_code(false, "Your code is 1234"),
+            Some("1234".to_string())
+        );
+        assert_eq!(
+            mac_copy_code(false, "G-482913 is your code"),
+            Some("482913".to_string())
+        );
+    }
+
+    #[test]
+    fn mac_conversations_without_a_code_keep_their_reply_field() {
+        assert_eq!(
+            mac_notification_buttons(&mac_conversation(), "see you at 5"),
+            MacNotificationButtons {
+                action_button: None,
+                other_button: None,
+                reply_field: true,
+            }
+        );
+        // A phone number is not a code.
+        assert_eq!(
+            mac_notification_buttons(&mac_conversation(), "Call 555-1234"),
+            MacNotificationButtons {
+                action_button: None,
+                other_button: None,
+                reply_field: true,
+            }
+        );
+        // Plain without a code is sent as it always was: no buttons set.
+        assert_eq!(
+            mac_notification_buttons(&NotificationKind::Plain, "see you at 5"),
+            MacNotificationButtons {
+                action_button: None,
+                other_button: None,
+                reply_field: false,
+            }
         );
     }
 
     #[test]
     fn mac_notifications_without_a_code_get_no_copy_button() {
-        assert_eq!(mac_copy_code_placement(false, false, "see you at 5"), None);
-        assert_eq!(mac_copy_code_placement(false, true, "Call 555-1234"), None);
+        assert_eq!(mac_copy_code(false, "see you at 5"), None);
+        assert_eq!(mac_copy_code(false, "Call 555-1234"), None);
         // The takeover notification keeps Switch Here, whatever its text.
-        assert_eq!(mac_copy_code_placement(true, false, "Code 1234"), None);
+        assert_eq!(mac_copy_code(true, "Code 1234"), None);
+    }
+
+    #[test]
+    fn mac_takeover_notification_keeps_switch_here_and_no() {
+        let takeover = MacNotificationButtons {
+            action_button: Some("Switch Here"),
+            other_button: Some("No"),
+            reply_field: false,
+        };
+        assert_eq!(
+            mac_notification_buttons(&NotificationKind::Takeover, ""),
+            takeover
+        );
+        // Even when its text happens to contain digits.
+        assert_eq!(
+            mac_notification_buttons(&NotificationKind::Takeover, "Code 1234"),
+            takeover
+        );
     }
 
     #[test]
     fn mac_action_button_copies_only_when_it_is_the_copy_button() {
+        // `Some` makes `did_activate` copy and return before the window
+        // opens; `None` lets the action button open the window, as before.
         assert_eq!(
-            mac_action_button_action(false, false, "Your code is 482913"),
+            mac_action_button_action(false, "Your code is 482913"),
             Some(NotificationAction::CopyCode("482913".to_string()))
         );
-        // Otherwise the action button opens the window, as before.
-        assert_eq!(mac_action_button_action(false, false, "hello"), None);
-        assert_eq!(mac_action_button_action(true, false, "Code 1234"), None);
-        assert_eq!(mac_action_button_action(false, true, "Code 1234"), None);
+        assert_eq!(mac_action_button_action(false, "hello"), None);
+        assert_eq!(mac_action_button_action(true, "Code 1234"), None);
+    }
+
+    #[test]
+    fn mac_action_button_click_copies_the_code_that_placed_the_button() {
+        // The click path re-derives the code from the delivered body with the
+        // same helper the builder used, so a reply-able sender's code copies
+        // (and never opens the window) exactly when Copy code was shown.
+        for (kind, body) in [
+            (mac_conversation(), "Your Acme code is 482913."),
+            (
+                NotificationKind::Plain,
+                "G-123456 is your Google verification code",
+            ),
+        ] {
+            let is_takeover = kind == NotificationKind::Takeover;
+            let buttons = mac_notification_buttons(&kind, body);
+            assert_eq!(buttons.action_button, Some("Copy code"));
+            assert_eq!(
+                mac_action_button_action(is_takeover, body),
+                mac_copy_code(is_takeover, body).map(NotificationAction::CopyCode)
+            );
+            assert!(mac_action_button_action(is_takeover, body).is_some());
+        }
+        // No Copy code button, no copy: the click opens the window.
+        let body = "see you at 5";
+        assert_eq!(
+            mac_notification_buttons(&mac_conversation(), body).action_button,
+            None
+        );
+        assert_eq!(mac_action_button_action(false, body), None);
     }
 
     #[test]

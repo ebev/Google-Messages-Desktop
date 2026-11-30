@@ -64,24 +64,33 @@ Node 24. Each item ends with its own device check.
   copied text is the digits only (`G-123456` → `123456`); first code wins.
   Still to do: confirm against real sign-in texts.
 - [x] **Action:** a "Copy code" button on the native notification when a code
-  matches — macOS NSUserNotification additional action (`gm-copycode:<code>`;
-  the app uses NSUserNotification, not UNNotification), Windows toast button
+  matches — macOS NSUserNotification action button (the app uses
+  NSUserNotification, not UNNotification), Windows toast button
   (`copycode`), Linux notify-rust action (`copycode`). Offered on message
   notifications (conversation and plain), never on the takeover one.
   Routed through `NotificationAction::CopyCode` in
   `handle_notification_action`, which copies without showing the window.
-- [ ] **macOS visible button (next version, owner decision 2026-11-24):** on
-  code-bearing notifications without a reply field, "Copy code" is the
-  NSUserNotification action button (`setActionButtonTitle`), with no
-  supplemental copy action; `ActionButtonClicked` copies,
-  `ContentsClicked` still opens the chat. Decided by
-  `mac_copy_code_placement` / `mac_action_button_action`, which re-read the
-  code from the delivered notification's own text (no extra state). On
-  notifications WITH a reply field the Reply button occupies that slot, so
-  Copy code stays in the menu there — a conflict with "single visible
-  button" for repliable senders, left for the owner to decide. The durable
-  multi-button fix is migrating to UserNotifications (UNNotificationCategory
-  actions). Device check pending.
+- [x] **macOS visible button (owner decision 2026-11-30, correcting the
+  2026-11-24 narrowing):** on EVERY code-bearing message notification,
+  reply-able sender or not, "Copy code" is the NSUserNotification action
+  button (`setHasActionButton` + `setActionButtonTitle`); `ActionButtonClicked`
+  copies without opening the window, `ContentsClicked` still opens the chat.
+  Because NSUserNotification gives the action button and the inline reply
+  field one slot, a code-bearing conversation notification is sent WITHOUT
+  `setHasReplyButton` (the body click opens the chat, so a reply is one tap
+  away); its quick-action emoji and Mark as Read stay in the menu next to the
+  button. Conversations without a code keep their reply field; the takeover
+  alert keeps Switch Here / No. Decided by `mac_notification_buttons` /
+  `mac_copy_code` / `mac_action_button_action`, which re-read the code from
+  the delivered notification's own text (no extra state), so the builder and
+  the click can't disagree. The 1.6.1 rule (code + reply field → Copy code in
+  the menu) was wrong: the owner's real MFA code came from a reply-able
+  contact and landed in the menu. The menu form (`gm-copycode:<code>`) is
+  gone. The trade of the reply field is a framework limit; the
+  UserNotifications migration (UNNotificationCategory actions, several
+  visible buttons plus a text-input action) on the roadmap removes it.
+  Device check pending (MFA text from a reply-able sender: Copy code visible,
+  no reply box; normal message: reply box; takeover: unchanged).
 - [x] **Clipboard:** `arboard` 3 (default features off, text only), not
   `tauri-plugin-clipboard-manager`: the plugin wraps arboard anyway and would
   add plugin registration and a capability for a Rust-only call. One handle
@@ -91,8 +100,9 @@ Node 24. Each item ends with its own device check.
   on Wayland); the `wayland-data-control` feature is not enabled.
 - [x] **Tests:** detector unit tests; a notification test asserting the action
   appears only when a code matches, and that the copied text is the code alone.
-  (Toast-XML test covers the button; the copied text is pinned by the detector
-  tests. The macOS/Linux builders and the clipboard write have no unit test.)
+  (Toast-XML test covers the Windows button; the `mac_*` tests cover the macOS
+  button layout and click routing; the copied text is pinned by the detector
+  tests. The Linux builder and the clipboard write have no unit test.)
 - [x] Device check (macOS, 2026-11-23): copy a real sign-in code from the toast — done; Windows pending.
 
 ### 3. Drag-and-drop attachments

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **macOS: "Copy code" is the visible button on every code-bearing
+  notification, including ones from reply-able senders.** 1.6.1 left Copy
+  code in the "Reply ▾" menu whenever the notification had a reply field, so
+  a real MFA code from a contact was two clicks away. Now any message
+  notification whose text carries a code shows Copy code as its action
+  button. That notification trades its inline reply field for the button
+  (macOS gives the two one slot); clicking the body still opens the chat.
+  Messages without a code keep their reply field, and the takeover alert is
+  unchanged.
 - **The popover no longer says Connected while Messages is open on another
   computer.** Its connection state is now resolved from the page's last report
   together with the app's own takeover flag, so a "connected" report that
