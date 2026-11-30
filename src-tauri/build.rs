@@ -37,6 +37,7 @@ fn main() {
             "clear_native_notifications",
             "report_heartbeat",
             "set_session_yielded",
+            "write_takeover_dump",
             "prompt_takeover_session",
             "press_enter_key",
             "log_page_diagnostic",

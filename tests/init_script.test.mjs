@@ -341,6 +341,185 @@ test('an ordinary "Use here" button with no takeover text is ignored', (t) => {
     assert.equal(count(page, 'set_session_yielded'), 0);
 });
 
+// --- Takeover prompt: shadow DOM, element types, wording ---
+
+// Google's dialog copy has changed over time. Each variant below must be
+// recognised as the takeover prompt when "Use here" sits next to it.
+const TAKEOVER_WORDING = [
+    ['another computer (v1.3 copy)', 'Google Messages is open on another computer'],
+    ['more than one tab', 'Google Messages for web is open in more than one tab'],
+    ['more than one window', 'Google Messages for web is open in more than one window'],
+    ['more than one browser', 'Google Messages for web is open in more than one browser'],
+    ['more than one tab or browser (current copy)', 'Google Messages for web is open in more than one tab or browser'],
+    ['open in another', 'Google Messages is open in another place'],
+    ['open elsewhere', 'Google Messages is open elsewhere'],
+    ['active on another', 'Google Messages is active on another device'],
+    ['move the session', 'Move the session to this app?'],
+    ['this device', 'Google Messages is open on this device'],
+];
+
+for (const [name, copy] of TAKEOVER_WORDING) {
+    test(`the takeover prompt is recognised by its "${name}" wording`, (t) => {
+        const page = loadPage();
+        t.after(page.close);
+        page.document.body.insertAdjacentHTML('beforeend', `<div><p>${copy}</p><button>Use here</button></div>`);
+        page.sync();
+        assert.deepEqual(last(page, 'set_session_yielded'), { yielded: true });
+    });
+}
+
+test('the takeover prompt is found inside an open shadow root', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    const host = page.document.createElement('mws-takeover-prompt');
+    page.document.body.appendChild(host);
+    host.attachShadow({ mode: 'open' }).innerHTML =
+        '<div><p>Google Messages for web is open in more than one tab or browser</p><button>Use here</button></div>';
+    page.sync();
+    assert.deepEqual(last(page, 'set_session_yielded'), { yielded: true });
+});
+
+test('"Move session here" clicks the Use here button inside a shadow root', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    const host = page.document.createElement('mws-takeover-prompt');
+    page.document.body.appendChild(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div><p>Google Messages for web is open in more than one tab or browser</p><button>Use here</button></div>';
+    let clicks = 0;
+    root.querySelector('button').addEventListener('click', () => { clicks++; });
+    page.sync();
+    page.window.__GM_SHOW_TAKEOVER_PROMPT();
+    const accept = [...page.document.getElementById('gm-takeover-modal').querySelectorAll('button')]
+        .find((b) => b.textContent === 'Move session here');
+    click(page.window, accept);
+    assert.equal(clicks, 1);
+});
+
+const TAKEOVER_ELEMENTS = [
+    ['a link', '<a href="#">Use here</a>'],
+    ['a role=link element', '<span role="link" tabindex="0">Use here</span>'],
+    ['a tabindex element', '<div tabindex="0">Use here</div>'],
+];
+
+for (const [name, markup] of TAKEOVER_ELEMENTS) {
+    test(`the takeover prompt is accepted as ${name}`, (t) => {
+        const page = loadPage();
+        t.after(page.close);
+        page.document.body.insertAdjacentHTML('beforeend',
+            `<div><p>Google Messages for web is open in more than one tab or browser</p>${markup}</div>`);
+        page.sync();
+        assert.deepEqual(last(page, 'set_session_yielded'), { yielded: true });
+    });
+}
+
+test('"Use here" in an unrelated link context is not the takeover prompt', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    page.document.body.insertAdjacentHTML('beforeend', '<div><p>Choose a SIM card</p><a href="#">Use here</a></div>');
+    page.sync();
+    assert.equal(count(page, 'set_session_yielded'), 0);
+});
+
+test('the takeover wording must be within 10 ancestors of the button', (t) => {
+    // The section holding the wording is the button's 10th ancestor here.
+    // Nine wrapper divs inside it put it 10th; ten put it 11th.
+    const nested = (levels, inner) => `${'<div>'.repeat(levels)}${inner}${'</div>'.repeat(levels)}`;
+    const wording = '<p>Google Messages for web is open in more than one tab or browser</p>';
+    const pageWith = (levels) => {
+        const page = loadPage();
+        t.after(page.close);
+        page.document.body.insertAdjacentHTML('beforeend',
+            `<section>${wording}${nested(levels, '<button>Use here</button>')}</section>`);
+        page.sync();
+        return page;
+    };
+
+    assert.deepEqual(last(pageWith(9), 'set_session_yielded'), { yielded: true }, 'wording 10th ancestor counts');
+    assert.equal(count(pageWith(10), 'set_session_yielded'), 0, 'wording 11th ancestor does not');
+});
+
+test('takeover wording in a container over 1000 characters does not count', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    page.document.body.insertAdjacentHTML('beforeend',
+        `<section><p>${'Lorem ipsum '.repeat(90)} Google Messages is open in another computer</p>` +
+        '<div><button>Use here</button></div></section>');
+    page.sync();
+    assert.equal(count(page, 'set_session_yielded'), 0);
+});
+
+// --- Diagnostic dump (takeover-dump.json) ---
+
+const NEAR_MISS_PAGE_HTML =
+    '<div><p>Google Messages for web is open in more than one tab or browser</p><span class="cta">Use here</span></div>';
+
+test('a near-miss "Use here" is dumped to takeover-dump.json, once per scan-window change', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    page.document.body.insertAdjacentHTML('beforeend', NEAR_MISS_PAGE_HTML);
+    page.sync();
+    assert.equal(count(page, 'set_session_yielded'), 0, 'a span is not a takeover prompt');
+
+    assert.equal(count(page, 'write_takeover_dump'), 1);
+    const dump = JSON.parse(last(page, 'write_takeover_dump').json);
+    assert.equal(dump.frameUrl, 'https://messages.google.com/web/conversations');
+    assert.equal(typeof dump.ts, 'string');
+    assert.equal(dump.candidates.length, 1);
+    const c = dump.candidates[0];
+    assert.equal(c.tag, 'span');
+    assert.equal(c.id, '');
+    assert.equal(c.class, 'cta');
+    assert.equal(c.text, 'Use here');
+    assert.equal(c.ariaLabel, '');
+    assert.deepEqual(c.inShadowRoot, [], 'light DOM has no host chain');
+    assert.ok(c.ancestors.includes('div'), `ancestors: ${c.ancestors}`);
+    assert.ok(c.outerHTML.includes('Use here'));
+    assert.ok(c.outerHTML.length <= 1500);
+
+    page.sync();
+    assert.equal(count(page, 'write_takeover_dump'), 1, 'an unchanged scan is not rewritten');
+
+    page.document.querySelector('.cta').textContent = 'Use here now';
+    page.sync();
+    assert.equal(count(page, 'write_takeover_dump'), 2, 'a changed scan is rewritten');
+});
+
+test('the dump records the shadow host chain of a near-miss', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    const host = page.document.createElement('mws-takeover-prompt');
+    page.document.body.appendChild(host);
+    host.attachShadow({ mode: 'open' }).innerHTML =
+        '<div><p>Google Messages for web is open in more than one tab or browser</p><span>Use here</span></div>';
+    page.sync();
+    const c = JSON.parse(last(page, 'write_takeover_dump').json).candidates[0];
+    assert.deepEqual(c.inShadowRoot, ['mws-takeover-prompt']);
+});
+
+test('a detected takeover also rewrites the dump, with the accepted button listed', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    addUseHereBanner(page.document);
+    page.sync();
+    assert.deepEqual(last(page, 'set_session_yielded'), { yielded: true });
+    const dump = JSON.parse(last(page, 'write_takeover_dump').json);
+    const button = dump.candidates.find((c) => c.tag === 'button');
+    assert.ok(button, 'the accepted button is in the dump');
+    assert.equal(button.text, 'Use here');
+});
+
+test('the dump never includes the text of messages', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    page.document.body.insertAdjacentHTML('beforeend',
+        '<div><p>Google Messages for web is open in more than one tab or browser</p>' +
+        '<span>Use here</span></div>');
+    page.document.getElementById('alice').insertAdjacentHTML('beforeend', '<span>SECRET CHAT TEXT</span>');
+    page.sync();
+    assert.equal(last(page, 'write_takeover_dump').json.includes('SECRET CHAT TEXT'), false);
+});
+
 // --- Heartbeat ---
 
 test('reports a healthy heartbeat on an idle page', (t) => {

@@ -2176,6 +2176,25 @@ fn prompt_takeover_session(app: tauri::AppHandle) {
     open_and_prompt_takeover(&app);
 }
 
+// Writes the page's takeover diagnostic to takeover-dump.json in the app data
+// directory (on macOS: ~/Library/Application Support/<bundle identifier>/).
+// The page sends it when its "Use here" scan finds an element, and only when
+// that set changes. Release builds have no debug log, so this file is the
+// evidence for a detector miss.
+#[tauri::command]
+fn write_takeover_dump(app: tauri::AppHandle, json: String) {
+    const MAX_DUMP_BYTES: usize = 64 * 1024;
+    if json.len() > MAX_DUMP_BYTES {
+        return;
+    }
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("takeover-dump.json"), json);
+    }
+}
+
 // Called from JS when "Google Messages is open on another computer" appears or
 // clears. When `yielded` becomes true, we pause background keep-alive/reloads
 // (allowing OS sleep) and pop a single notification offering to switch back.
@@ -2477,6 +2496,7 @@ pub fn run() {
             clear_native_notifications,
             report_heartbeat,
             set_session_yielded,
+            write_takeover_dump,
             prompt_takeover_session,
             press_enter_key,
             log_page_diagnostic,

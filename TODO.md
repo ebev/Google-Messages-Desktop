@@ -25,13 +25,32 @@ popover's footer still said Connected.
   session on the page for "Use here" to move. Pinned by three unit tests.
   Note this covers a stale/early `connected` report, not a detector miss:
   the flag comes from the same detector.
-- [ ] **Device check (macOS):** open Messages on another computer → popover
-  shows "Not connected" + Use here; choose Use here → back to Connected;
-  phone-offline and signed-out unchanged. If the popover still says Connected
-  AND the app's own "is open on another computer" notification / "Move
-  Google Messages here?" prompt did not appear, the detector missed: capture
-  the prompt's DOM (element tag, text, ancestors) and widen
-  `findUseHereButton` to match it.
+- [x] **Detector history:** v1.3 shipped the takeover detector against the
+  markup of that time, and it worked then. Google's UI has since drifted. The
+  owner's copy on 2026-11-30 reads "Google Messages for web is open in more
+  than one tab or browser", which the old `another (computer|window|tab|browser)`
+  regex rejected. The old scan also used a light-DOM-only `querySelectorAll`,
+  so it could not see a prompt in an open shadow root. Whether Google's prompt
+  sits in one is unverified until the device check or the dump confirms it.
+- [x] **Deep scan:** `scanUseHere` walks the light DOM and open shadow roots
+  (at most 8000 elements and 6 shadow levels per scan). Candidates are
+  `button, [role="button"], a, [role="link"], [tabindex]`. The "Use here" text
+  must sit in an element of at most 200 characters, and a takeover wording
+  phrase must sit in an ancestor within 10 levels and 1000 characters. Phrases
+  are pinned in `TAKEOVER_WORDING` and by tests. Closed shadow roots cannot be
+  read from outside and are still invisible.
+- [ ] **Evidence if it still misses:** `takeover-dump.json` in the app data
+  folder (macOS: `~/Library/Application Support/<bundle identifier>/`).
+  It holds the "Use here" elements the scan saw: tag, id, class, aria label,
+  text (≤400), up to 6 ancestors, shadow host chain and outer HTML (≤1500). It is
+  rewritten only when that set changes, and also when the prompt is detected.
+  It holds no chat text, because elements over 200 characters are skipped.
+  If the prompt appears without the notification, send this file.
+- [ ] **Device check (macOS):** open Messages on another computer → the "Move
+  Google Messages here?" prompt and takeover notification appear, and the
+  popover shows "Not connected" + Use here; choose Use here → back to
+  Connected; phone-offline and signed-out unchanged. If the prompt is missing
+  and the popover still says Connected, send `takeover-dump.json`.
 
 ## v1.6 — Node upgrade, copy-on-demand codes, drag-and-drop attachments
 

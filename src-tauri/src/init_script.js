@@ -1354,29 +1354,161 @@
     }
 
     // --- "Google Messages is open on another computer" protection ---
-    function findUseHereButton() {
-        if (!onMessagesHost()) return null;
-        const buttons = document.querySelectorAll('button, [role="button"]');
-        for (let i = 0; i < buttons.length; i++) {
-            const btn = buttons[i];
-            if (!isElementVisible(btn)) continue;
-            const label = ((btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).trim();
-            if (/^use here$/i.test(btn.textContent ? btn.textContent.trim() : '') || /\buse here\b/i.test(label)) {
-                // Confirm an ancestor container mentions another computer/window/tab
-                let cur = btn.parentElement;
-                for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
-                    const txt = cur.textContent || '';
-                    if (txt.length < 600 && /another (computer|window|tab|browser)|open (on|in) another/i.test(txt)) {
-                        return btn;
-                    }
+    // Google's Lit app can put the takeover prompt inside an open shadow root,
+    // and the prompt need not be a <button>. The scan therefore walks light
+    // DOM and open shadow roots, with caps on work. Closed shadow roots cannot
+    // be read from outside, so a prompt inside one stays invisible.
+    const USE_HERE_RE = /\buse here\b/i;
+    const USE_HERE_CANDIDATE_SELECTOR = 'button, [role="button"], a, [role="link"], [tabindex]';
+    // Lower-case phrases from the takeover copy, matched against the text of
+    // an ancestor of the "Use here" element. Google has changed its wording, so
+    // each phrase is pinned by a test.
+    const TAKEOVER_WORDING = [
+        'another computer', 'another window', 'another tab', 'another browser',
+        'more than one tab', 'more than one window', 'more than one browser',
+        'more than one tab or browser',
+        'open in another', 'open on another', 'open elsewhere',
+        'active on another', 'move the session', 'this device'
+    ];
+    const USE_HERE_LABEL_MAX = 200;      // longest text of a "Use here" element
+    const USE_HERE_ANCESTOR_DEPTH = 10;  // ancestors checked for the wording
+    const USE_HERE_TEXT_WINDOW = 1000;   // longest ancestor text checked
+    const DEEP_SCAN_MAX_ELEMENTS = 8000;
+    const DEEP_SCAN_MAX_SHADOW_DEPTH = 6;
+    const DUMP_MAX_CANDIDATES = 8;
+
+    function normalizeText(s) {
+        return (s || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function ownText(el) {
+        let out = '';
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === 3) out += n.nodeValue;
+        }
+        return normalizeText(out);
+    }
+
+    // Every element in the light DOM and in open shadow roots, with the chain
+    // of shadow hosts each one sits under (outermost first).
+    function deepElements() {
+        const out = [];
+        const roots = [{ root: document, hosts: [] }];
+        for (let q = 0; q < roots.length; q++) {
+            const entry = roots[q];
+            const all = entry.root.querySelectorAll('*');
+            for (let i = 0; i < all.length; i++) {
+                if (out.length >= DEEP_SCAN_MAX_ELEMENTS) return out;
+                const el = all[i];
+                out.push({ el: el, hosts: entry.hosts });
+                if (el.shadowRoot && entry.hosts.length < DEEP_SCAN_MAX_SHADOW_DEPTH) {
+                    roots.push({ root: el.shadowRoot, hosts: entry.hosts.concat([el]) });
                 }
+            }
+        }
+        return out;
+    }
+
+    // The parent, or the shadow host when the element is a shadow root's child.
+    function parentAcrossShadow(el) {
+        if (el.parentElement) return el.parentElement;
+        const root = el.getRootNode ? el.getRootNode() : null;
+        return root && root.host ? root.host : null;
+    }
+
+    function describeElement(el) {
+        const classes = (el.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean).slice(0, 4);
+        return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') +
+            (classes.length ? '.' + classes.join('.') : '');
+    }
+
+    // The "Use here" element is accepted only when an ancestor within reach
+    // mentions the takeover wording. Returns that ancestor, or null.
+    function confirmingAncestor(el) {
+        let cur = parentAcrossShadow(el);
+        for (let depth = 0; cur && depth < USE_HERE_ANCESTOR_DEPTH; depth++, cur = parentAcrossShadow(cur)) {
+            const txt = normalizeText(cur.textContent).toLowerCase();
+            // Ancestors only grow going up, so the first one over the window ends the search.
+            if (txt.length > USE_HERE_TEXT_WINDOW) break;
+            if (TAKEOVER_WORDING.some(function (phrase) { return txt.indexOf(phrase) !== -1; })) {
+                return cur;
             }
         }
         return null;
     }
 
+    // One pass over the page. `button` is the accepted prompt element (or null).
+    // `labelled` lists every element whose own text or aria label says "use
+    // here", accepted or not. The dump is built from `labelled`.
+    function scanUseHere() {
+        const scan = { button: null, labelled: [] };
+        if (!onMessagesHost()) return scan;
+        const entries = deepElements();
+        for (let i = 0; i < entries.length; i++) {
+            const el = entries[i].el;
+            const hosts = entries[i].hosts;
+            const isCandidate = el.matches(USE_HERE_CANDIDATE_SELECTOR);
+            // A candidate nested in another candidate is reported through its outer one.
+            if (!isCandidate && el.parentElement && el.parentElement.closest(USE_HERE_CANDIDATE_SELECTOR)) continue;
+            const aria = normalizeText((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('aria-description') || ''));
+            const text = normalizeText(isCandidate ? el.textContent : ownText(el));
+            if (!USE_HERE_RE.test(text) && !USE_HERE_RE.test(aria)) continue;
+            // Only short elements are inspected, so the dump never holds chat text.
+            if (normalizeText(el.textContent).length > USE_HERE_LABEL_MAX) continue;
+
+            const accepted = isCandidate && isElementVisible(el) && !!confirmingAncestor(el);
+            if (accepted && !scan.button) scan.button = el;
+            if (scan.labelled.length < DUMP_MAX_CANDIDATES) scan.labelled.push({ el: el, hosts: hosts });
+        }
+        return scan;
+    }
+
+    function findUseHereButton() {
+        return scanUseHere().button;
+    }
+
     function detectOtherSession() {
         return !!findUseHereButton();
+    }
+
+    // --- takeover-dump.json: the evidence channel for a detector miss ---
+    // Release builds have no debug log, so the page writes what it sees about the
+    // "Use here" elements into the app data dir. Only UI chrome is included:
+    // elements with short text, their ancestors' tags/ids/classes, and their
+    // own markup. The file is rewritten only when the set of labelled elements changes.
+    let lastTakeoverDumpKey = null;
+
+    function describeTakeoverCandidate(entry) {
+        const el = entry.el;
+        const ancestors = [];
+        for (let cur = parentAcrossShadow(el); cur && ancestors.length < 6; cur = parentAcrossShadow(cur)) {
+            ancestors.push(describeElement(cur));
+        }
+        return {
+            tag: el.tagName.toLowerCase(),
+            id: el.id || '',
+            class: el.getAttribute('class') || '',
+            ariaLabel: (el.getAttribute('aria-label') || '').slice(0, 400),
+            text: normalizeText(el.textContent).slice(0, 400),
+            ancestors: ancestors,
+            inShadowRoot: entry.hosts.map(describeElement),
+            outerHTML: (el.outerHTML || '').slice(0, 1500),
+        };
+    }
+
+    function recordTakeoverScan(scan) {
+        if (!scan.labelled.length) return;
+        const candidates = scan.labelled.map(describeTakeoverCandidate);
+        const key = JSON.stringify(candidates);
+        if (key === lastTakeoverDumpKey) return;
+        lastTakeoverDumpKey = key;
+        send('write_takeover_dump', {
+            json: JSON.stringify({
+                ts: new Date().toISOString(),
+                frameUrl: location.origin + location.pathname,
+                candidates: candidates,
+            }),
+        });
     }
 
     function syncSessionYielded(yielded) {
@@ -1454,7 +1586,9 @@
     }
 
     function checkSessionState() {
-        const other = detectOtherSession();
+        const scan = scanUseHere();
+        recordTakeoverScan(scan);
+        const other = !!scan.button;
         syncConnectionState(other);
         if (!onMessagesHost()) return;
         if (other) {

@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once the session moves back it returns to Connected. The takeover takes
   precedence over connected, loading, offline and phone; signed-out and
   non-Messages pages are shown as before.
+- **The "open on another computer" state is recognised again.** Google moved
+  its takeover wording to "open in more than one tab or browser", which the
+  detector did not match. The detector now also searches open shadow roots
+  (the prompt may sit there) and accepts links and tabindex elements as the
+  "Use here" control. The shadow-DOM placement is not yet confirmed on a live page. Takeover notification, "Move Google Messages here?"
+  prompt, and the popover's elsewhere state follow from that. If the prompt
+  still does not show, the app writes `takeover-dump.json` to its data folder
+  (on macOS: `~/Library/Application Support/<bundle identifier>/`).
 
 ## [1.6.1] - 2026-11-23
 
