@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **The popover no longer says Connected while Messages is open on another
+  computer.** Its connection state is now resolved from the page's last report
+  together with the app's own takeover flag, so a "connected" report that
+  arrived before the takeover banner, or outlived it, can no longer win. While
+  the session is elsewhere the footer shows "Not connected" with "Use here";
+  once the session moves back it returns to Connected. The takeover takes
+  precedence over connected, loading, offline and phone; signed-out and
+  non-Messages pages are shown as before.
+
 ## [1.6.1] - 2026-11-23
 
 ### Fixed

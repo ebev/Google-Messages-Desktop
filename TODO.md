@@ -1,5 +1,38 @@
 # TODO
 
+## v1.6.x — Popover said "Connected" while the session was open elsewhere
+
+Reported on macOS: Google's page showed its "Use here" prompt while the tray
+popover's footer still said Connected.
+
+- [x] **Mechanism, ruled out:** the per-frame race (the init script runs in
+  every frame, but it returns before any session wiring in non-top frames, and
+  the Rust heartbeat evals only into the main window — pinned by the "only the
+  top-level frame reports the connection state" test); and the yielded-state
+  pause (the heartbeat runs `checkSessionState` before its yielded early-return,
+  and the body MutationObserver keeps running checks while Rust skips ticks).
+  With a working detector, no code path produces a steady `connected` during
+  a takeover. The remaining candidate is a detection miss in
+  `findUseHereButton` (element not `button`/`[role=button]`, wording not
+  matching `another (computer|window|tab|browser)`, ancestor text ≥600 chars
+  or >6 levels). Not confirmable without the live page; see device check.
+- [x] **Fix (Rust single writer):** `resolve_connection_state(yielded, page)`
+  combines the page's last report with `SESSION_YIELDED`. `get_popover_state`
+  and every push to the popover go through it, and `set_session_yielded`
+  pushes when the flag flips. **Precedence** mirrors `readConnectionState`'s
+  own order: the takeover beats `connected`, `loading`, `offline` and `phone`;
+  `signed-out` and `""` (not a Messages page) pass through, since there is no
+  session on the page for "Use here" to move. Pinned by three unit tests.
+  Note this covers a stale/early `connected` report, not a detector miss:
+  the flag comes from the same detector.
+- [ ] **Device check (macOS):** open Messages on another computer → popover
+  shows "Not connected" + Use here; choose Use here → back to Connected;
+  phone-offline and signed-out unchanged. If the popover still says Connected
+  AND the app's own "is open on another computer" notification / "Move
+  Google Messages here?" prompt did not appear, the detector missed: capture
+  the prompt's DOM (element tag, text, ancestors) and widen
+  `findUseHereButton` to match it.
+
 ## v1.6 — Node upgrade, copy-on-demand codes, drag-and-drop attachments
 
 Goal: modernise the toolchain (the CI pins Node 22, two LTS lines behind 24/26),
