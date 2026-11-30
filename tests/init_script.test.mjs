@@ -723,6 +723,25 @@ test('the popover is told Messages is still loading until its main UI appears', 
     assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
 });
 
+test('only the top-level frame reports the connection state', (t) => {
+    // The script runs in every frame; a subframe showing a conversation list
+    // must not report "connected" over the top frame's "elsewhere", since Rust
+    // keeps one state for the whole page.
+    const page = loadPage();
+    t.after(page.close);
+    const before = count(page, 'set_connection_state');
+    const frame = page.document.createElement('iframe');
+    page.document.body.appendChild(frame);
+    const sub = frame.contentWindow;
+    sub.__TAURI_INTERNALS__ = page.window.__TAURI_INTERNALS__;
+    sub.Element.prototype.getBoundingClientRect = page.window.Element.prototype.getBoundingClientRect;
+    sub.document.body.innerHTML = page.document.body.innerHTML;
+    sub.eval(SCRIPT.replace('__GM_NOTIFICATIONS_DEFAULT__', 'true').replace('__GM_KEEP_ALIVE_DEFAULT__', 'true'));
+    assert.equal(sub.__gmHeartbeat, undefined, 'the subframe installs no heartbeat');
+    assert.equal(count(page, 'set_connection_state'), before);
+    assert.equal(count(page, 'set_session_yielded'), 0);
+});
+
 // --- Contact photos for the popover ---
 
 function addPhoto(page, rowId, src, inside) {
