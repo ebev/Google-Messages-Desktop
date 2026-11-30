@@ -179,8 +179,9 @@ static LAST_AUTO_RELOAD_SECS: AtomicU64 = AtomicU64::new(0);
 // The latest conversations the page reported for the tray popover, and when
 // the popover last hid itself because it lost focus.
 static RECENT_CONVERSATIONS: Mutex<Vec<RecentConversation>> = Mutex::new(Vec::new());
-// The page's connection state for the popover footer (see CONNECTION_STATES);
-// empty until the page reports one.
+// The page's last reported connection state (see CONNECTION_STATES); empty
+// until the page reports one. What the popover shows is this combined with
+// SESSION_YIELDED by resolve_connection_state.
 static CONNECTION_STATE: Mutex<String> = Mutex::new(String::new());
 static POPOVER_HIDDEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
 // The popover's height as its page last asked for (fit to its content), and
@@ -242,7 +243,8 @@ struct RecentConversation {
 #[serde(rename_all = "camelCase")]
 struct PopoverState {
     conversations: Vec<RecentConversation>,
-    // One of CONNECTION_STATES, or empty if the page hasn't said.
+    // One of CONNECTION_STATES, or empty if the page hasn't said; see
+    // resolve_connection_state.
     connection: String,
     quick_action: String,
     theme: Option<String>,
@@ -1907,14 +1909,43 @@ fn set_connection_state(app: tauri::AppHandle, state: String) {
         String::new()
     };
     ipc_log!("set_connection_state: {state}");
-    if let Ok(json) = serde_json::to_string(&state) {
-        eval_in_popover(
-            &app,
-            &format!("window.__gmPopoverConnection && window.__gmPopoverConnection({json});"),
-        );
-    }
     if let Ok(mut current) = CONNECTION_STATE.lock() {
         *current = state;
+    }
+    push_connection_state(&app);
+}
+
+// The connection state the popover shows: the page's last report, except
+// that while the session is yielded to another computer (SESSION_YIELDED,
+// set by the same page check) it is "elsewhere", so the popover never says
+// Connected on a report that predates the takeover banner or outlives it.
+// The order matches readConnectionState in init_script.js: the takeover
+// beats "connected", "loading", "offline" and "phone", while "signed-out"
+// and "" (not a Messages page) pass through, since there is no session on
+// the page for "Use here" to move.
+fn resolve_connection_state(yielded: bool, page_state: &str) -> String {
+    if yielded && !matches!(page_state, "signed-out" | "") {
+        "elsewhere".to_string()
+    } else {
+        page_state.to_string()
+    }
+}
+
+fn current_connection_state() -> String {
+    let page_state = CONNECTION_STATE
+        .lock()
+        .map(|state| state.clone())
+        .unwrap_or_default();
+    resolve_connection_state(SESSION_YIELDED.load(Ordering::Relaxed), &page_state)
+}
+
+// Tells the popover, if it exists, the resolved connection state.
+fn push_connection_state(app: &tauri::AppHandle) {
+    if let Ok(json) = serde_json::to_string(&current_connection_state()) {
+        eval_in_popover(
+            app,
+            &format!("window.__gmPopoverConnection && window.__gmPopoverConnection({json});"),
+        );
     }
 }
 
@@ -1926,10 +1957,7 @@ fn get_popover_state(app: tauri::AppHandle) -> PopoverState {
             .lock()
             .map(|recent| recent.clone())
             .unwrap_or_default(),
-        connection: CONNECTION_STATE
-            .lock()
-            .map(|state| state.clone())
-            .unwrap_or_default(),
+        connection: current_connection_state(),
         quick_action: settings.quick_action,
         theme: settings.theme,
     }
@@ -2131,6 +2159,10 @@ fn set_session_yielded(app: tauri::AppHandle, yielded: bool) {
 
     let was_yielded = SESSION_YIELDED.swap(yielded, Ordering::Relaxed);
     sync_os_keep_alive(&app);
+    // The flag changes what the popover shows (see resolve_connection_state).
+    if was_yielded != yielded {
+        push_connection_state(&app);
+    }
 
     if yielded {
         reset_watchdog_counters();
@@ -3164,6 +3196,33 @@ mod tests {
 
     // The settings placeholders are substituted by plain string replacement,
     // so each must appear exactly once in the injected script.
+    #[test]
+    fn popover_shows_elsewhere_while_the_session_is_yielded() {
+        // The page's last report may be stale or from before the takeover
+        // banner rendered; the takeover flag wins over "all is well".
+        assert_eq!(resolve_connection_state(true, "connected"), "elsewhere");
+        assert_eq!(resolve_connection_state(true, "loading"), "elsewhere");
+        assert_eq!(resolve_connection_state(true, "elsewhere"), "elsewhere");
+    }
+
+    #[test]
+    fn popover_shows_the_page_state_once_the_session_is_back() {
+        for state in CONNECTION_STATES.iter().chain([""].iter()) {
+            assert_eq!(resolve_connection_state(false, state), *state);
+        }
+    }
+
+    #[test]
+    fn takeover_precedence_follows_the_pages_own_order() {
+        // readConnectionState checks the takeover banner before the network
+        // and phone, but after sign-in and the host; Rust keeps that order so
+        // the popover sees one answer whichever side reported last.
+        assert_eq!(resolve_connection_state(true, "offline"), "elsewhere");
+        assert_eq!(resolve_connection_state(true, "phone"), "elsewhere");
+        assert_eq!(resolve_connection_state(true, "signed-out"), "signed-out");
+        assert_eq!(resolve_connection_state(true, ""), "");
+    }
+
     #[test]
     fn init_script_has_each_placeholder_once() {
         for token in ["__GM_NOTIFICATIONS_DEFAULT__", "__GM_KEEP_ALIVE_DEFAULT__"] {
