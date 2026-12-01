@@ -499,11 +499,30 @@
         font-size: 12.5px;
         font-weight: 500;
         cursor: pointer;
+        flex-shrink: 0;
         transition: background-color 0.12s ease;
       }
 
-      .btn:hover {
+      .btn:hover:not(:disabled) {
         background: var(--btn-hover);
+      }
+
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+
+      .diag-result {
+        margin-top: 4px;
+        font-size: 11px;
+        color: var(--muted);
+        word-break: break-all;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .diag-result[hidden] {
+        display: none;
       }
 
       .btn.primary {
@@ -706,6 +725,23 @@
         }
       }
 
+      async function saveDiagnostics() {
+        els.saveDiagnosticsBtn.disabled = true;
+        try {
+          const savedPath = await invoke('export_diagnostics');
+          showStatus('Saved diagnostics.json', false);
+          if (els.diagnosticsResult) {
+            els.diagnosticsResult.textContent = savedPath ? 'Saved to ' + savedPath : 'Saved diagnostics.json';
+            els.diagnosticsResult.hidden = false;
+          }
+        } catch (e) {
+          console.error('Failed to save diagnostics:', e);
+          showStatus('Failed to save diagnostics', true);
+        } finally {
+          els.saveDiagnosticsBtn.disabled = false;
+        }
+      }
+
       function closeWindow() {
         invoke('plugin:window|close', { label: 'settings' }).catch((e) => {
           console.error('Failed to close window:', e);
@@ -738,7 +774,7 @@
       }
 
       function init() {
-        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
+        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'saveDiagnosticsBtn', 'diagnosticsResult', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
           els[id] = document.getElementById(id);
         });
         els.themeButtons = document.querySelectorAll('.seg-btn[data-theme-val]');
@@ -789,6 +825,7 @@
           els.startUrl.value = '';
           save();
         });
+        els.saveDiagnosticsBtn.addEventListener('click', saveDiagnostics);
         els.saveBtn.addEventListener('click', save);
         els.closeBtn.addEventListener('click', closeWindow);
         document.addEventListener('keydown', handleKeydown);
@@ -1019,6 +1056,28 @@
               <input id="startUrl" type="text" placeholder="https://messages.google.com/web/" spellcheck="false" />
               <button type="button" id="resetUrlBtn" class="reset-btn" title="Reset to default URL">Default</button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Diagnostics -->
+      <div class="section">
+        <div class="section-title">Diagnostics</div>
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-icon icon-slate" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z" />
+                </svg>
+              </div>
+              <div class="row-text">
+                <div class="setting-title">Report a problem</div>
+                <div class="setting-desc">Save a JSON summary of version, OS, non-identifying settings, and recent connection events for issue reports. Never includes messages, contacts, or paths.</div>
+                <div id="diagnosticsResult" class="diag-result" hidden></div>
+              </div>
+            </div>
+            <button type="button" id="saveDiagnosticsBtn" class="btn">Save diagnostics…</button>
           </div>
         </div>
       </div>

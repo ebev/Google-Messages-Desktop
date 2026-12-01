@@ -25,7 +25,13 @@ native-feeling, and complete as a desktop citizen.
 - Settings window (tray menu → **Settings…**, `Ctrl+,` / `Cmd+,`, or the
   floating gear in the app): **Launch at Login**, **Start in system tray**,
   **Show desktop notifications**, **Keep connected in background**, theme
-  override (System / Light / Dark), and a custom start URL
+  override (System / Light / Dark), a custom start URL, and a **Diagnostics**
+  section with **Save diagnostics…**
+- **Save diagnostics…** in Settings for public issue reports: exports a
+  sanitized `diagnostics.json` to the app data directory (and reveals it in the
+  file manager) with version, OS, non-identifying settings, recent connection
+  transitions, bounded diagnostic log lines, and session counts — never
+  messages, contacts, phone numbers, tokens, or user-identifying paths
 - Closes to tray instead of quitting (hiding the macOS Dock icon and
   Windows/Linux taskbar presence while in the tray); single-instance enforced;
   window size, position, and maximized state remembered across launches

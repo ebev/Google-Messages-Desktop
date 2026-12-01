@@ -41,6 +41,7 @@ fn main() {
             "prompt_takeover_session",
             "press_enter_key",
             "log_page_diagnostic",
+            "export_diagnostics",
             "set_recent_conversations",
             "set_connection_state",
             "get_popover_state",

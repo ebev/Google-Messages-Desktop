@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Mutex, OnceLock,
@@ -105,6 +106,12 @@ const PAUSE_ONE_HOUR_SECS: i64 = 3_600;
 const PAUSE_MORNING_HOUR_SECS: i64 = 8 * 3_600;
 const SECS_PER_DAY: i64 = 86_400;
 
+// Bounded diagnostics rings and export filename (in app_data_dir).
+const MAX_CONNECTION_HISTORY: usize = 20;
+const MAX_DIAGNOSTIC_LOG: usize = 50;
+const MAX_DIAGNOSTIC_LINE_CHARS: usize = 300;
+const DIAGNOSTICS_FILENAME: &str = "diagnostics.json";
+
 // What a Windows toast reports back when it is clicked: `launch` for the body,
 // and each button's `arguments`. The reply text arrives under the input's id.
 #[cfg(any(windows, test))]
@@ -191,6 +198,11 @@ static RECENT_CONVERSATIONS: Mutex<Vec<RecentConversation>> = Mutex::new(Vec::ne
 // until the page reports one. What the popover shows is this combined with
 // SESSION_YIELDED by resolve_connection_state.
 static CONNECTION_STATE: Mutex<String> = Mutex::new(String::new());
+// Bounded rings and session counters for public diagnostics exports.
+static CONNECTION_HISTORY: Mutex<VecDeque<ConnectionTransition>> = Mutex::new(VecDeque::new());
+static DIAGNOSTIC_LOG: Mutex<VecDeque<DiagnosticEntry>> = Mutex::new(VecDeque::new());
+static NOTIFICATIONS_SENT: AtomicU64 = AtomicU64::new(0);
+static NOTIFICATIONS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 static POPOVER_HIDDEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
 // The popover's height as its page last asked for (fit to its content), and
 // the tray icon it was last opened from, so a new height keeps it anchored.
@@ -355,6 +367,353 @@ struct WindowSize {
     x: Option<f64>,
     y: Option<f64>,
     maximized: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct ConnectionTransition {
+    ts: u64,
+    state: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct DiagnosticEntry {
+    ts: u64,
+    line: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct DiagnosticsSettings {
+    start_in_tray: bool,
+    launch_at_login: bool,
+    show_notifications: bool,
+    background_keep_alive: bool,
+    tray_popover: bool,
+    theme: String,
+    quick_action_configured: bool,
+    has_custom_start_url: bool,
+    has_saved_window_geometry: bool,
+    notifications_paused: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct DiagnosticsCounts {
+    conversations_reported: usize,
+    unread_total: u32,
+    notifications_sent: u64,
+    notifications_suppressed: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct DiagnosticsReport {
+    app_version: String,
+    build_channel: String,
+    os: String,
+    os_version: String,
+    arch: String,
+    exported_at: u64,
+    settings: DiagnosticsSettings,
+    connection_state: String,
+    connection_history: Vec<ConnectionTransition>,
+    diagnostic_log: Vec<DiagnosticEntry>,
+    counts: DiagnosticsCounts,
+}
+
+struct DiagnosticsSnapshot<'a> {
+    exported_at: u64,
+    os_version: String,
+    settings: &'a Settings,
+    connection_state: &'a str,
+    connection_history: &'a [ConnectionTransition],
+    diagnostic_log: &'a [DiagnosticEntry],
+    conversations_reported: usize,
+    unread_total: u32,
+    notifications_sent: u64,
+    notifications_suppressed: u64,
+}
+
+fn normalize_connection_state(state: &str) -> &'static str {
+    CONNECTION_STATES
+        .iter()
+        .copied()
+        .find(|&valid| valid == state)
+        .unwrap_or("")
+}
+
+fn is_path_segment_delim(ch: char) -> bool {
+    matches!(
+        ch,
+        '/' | '\\' | '\'' | '"' | ',' | ';' | ')' | ']' | '}' | '>'
+    ) || ch.is_whitespace()
+}
+
+// Replaces `/Users/<name>`, `/home/<name>`, and `<drive>:\Users\<name>` (or
+// forward-slash Windows form) with `<redacted>` so OS usernames never leak
+// into exported diagnostics.
+fn scrub_home_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        let matched_prefix_len = if rest.starts_with("/Users/") {
+            Some("/Users/".len())
+        } else if rest.starts_with("/home/") {
+            Some("/home/".len())
+        } else if bytes.len().saturating_sub(i) >= 9
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && matches!(bytes[i + 8], b'\\' | b'/')
+        {
+            Some(9)
+        } else {
+            None
+        };
+
+        if let Some(prefix_len) = matched_prefix_len {
+            out.push_str(&input[i..i + prefix_len]);
+            i += prefix_len;
+            let seg_start = i;
+            while i < input.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if is_path_segment_delim(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > seg_start {
+                out.push_str("<redacted>");
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn sanitize_diagnostic_line(line: &str) -> String {
+    let mut single_line = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch.is_control() {
+            single_line.push(' ');
+        } else {
+            single_line.push(ch);
+        }
+    }
+    let scrubbed = scrub_home_paths(single_line.trim());
+    truncate_chars(&scrubbed, MAX_DIAGNOSTIC_LINE_CHARS)
+}
+
+fn push_connection_transition(ring: &mut VecDeque<ConnectionTransition>, ts: u64, state: &str) {
+    let normalized = normalize_connection_state(state);
+    if ring.back().is_some_and(|last| last.state == normalized) {
+        return;
+    }
+    if ring.len() >= MAX_CONNECTION_HISTORY {
+        ring.pop_front();
+    }
+    ring.push_back(ConnectionTransition {
+        ts,
+        state: normalized.to_string(),
+    });
+}
+
+fn record_connection_transition(state: &str) {
+    if let Ok(mut ring) = CONNECTION_HISTORY.lock() {
+        push_connection_transition(&mut ring, now_epoch_secs(), state);
+    }
+}
+
+fn push_diagnostic_line(ring: &mut VecDeque<DiagnosticEntry>, ts: u64, line: &str) {
+    let sanitized = sanitize_diagnostic_line(line);
+    if sanitized.is_empty() {
+        return;
+    }
+    if ring.len() >= MAX_DIAGNOSTIC_LOG {
+        ring.pop_front();
+    }
+    ring.push_back(DiagnosticEntry {
+        ts,
+        line: sanitized,
+    });
+}
+
+fn record_diagnostic_line(line: &str) {
+    if let Ok(mut ring) = DIAGNOSTIC_LOG.lock() {
+        push_diagnostic_line(&mut ring, now_epoch_secs(), line);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_os_release(contents: &str) -> Option<String> {
+    let unquote = |v: &str| {
+        let v = v.trim();
+        v.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(v)
+            .trim()
+            .to_string()
+    };
+    let mut name = None;
+    let mut version_id = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            let pretty = unquote(val);
+            if !pretty.is_empty() {
+                return Some(pretty);
+            }
+        } else if let Some(val) = line.strip_prefix("NAME=") {
+            let parsed = unquote(val);
+            if !parsed.is_empty() {
+                name = Some(parsed);
+            }
+        } else if let Some(val) = line.strip_prefix("VERSION_ID=") {
+            let parsed = unquote(val);
+            if !parsed.is_empty() {
+                version_id = Some(parsed);
+            }
+        }
+    }
+    match (name, version_id) {
+        (Some(n), Some(v)) => Some(format!("{n} {v}")),
+        (Some(n), None) => Some(n),
+        _ => None,
+    }
+}
+
+fn os_version_string() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+        {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !ver.is_empty() {
+                    return format!("macOS {ver}");
+                }
+            }
+        }
+        "macOS".to_string()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = std::fs::read_to_string("/etc/os-release") {
+            if let Some(pretty) = parse_os_release(&contents) {
+                return pretty;
+            }
+        }
+        if let Ok(kernel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let k = kernel.trim();
+            if !k.is_empty() {
+                return format!("Linux {k}");
+            }
+        }
+        "Linux".to_string()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("cmd")
+            .args(["/C", "ver"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !ver.is_empty() {
+                    return ver;
+                }
+            }
+        }
+        "Windows".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        std::env::consts::OS.to_string()
+    }
+}
+
+fn build_diagnostics_json(snapshot: &DiagnosticsSnapshot<'_>) -> Result<String, serde_json::Error> {
+    let build_channel = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+    .to_string();
+
+    let theme = match snapshot.settings.theme.as_deref() {
+        Some("light") => "light",
+        Some("dark") => "dark",
+        _ => "system",
+    }
+    .to_string();
+
+    let now_i64 = snapshot.exported_at.min(i64::MAX as u64) as i64;
+    let settings = DiagnosticsSettings {
+        start_in_tray: snapshot.settings.start_in_tray,
+        launch_at_login: snapshot.settings.launch_at_login,
+        show_notifications: snapshot.settings.show_notifications,
+        background_keep_alive: snapshot.settings.background_keep_alive,
+        tray_popover: snapshot.settings.tray_popover,
+        theme,
+        quick_action_configured: !snapshot.settings.quick_action.trim().is_empty(),
+        has_custom_start_url: snapshot.settings.start_url.is_some(),
+        has_saved_window_geometry: snapshot.settings.main_window_size.is_some(),
+        notifications_paused: is_paused(snapshot.settings.paused_until, now_i64),
+    };
+
+    let history_start = snapshot
+        .connection_history
+        .len()
+        .saturating_sub(MAX_CONNECTION_HISTORY);
+    let connection_history = snapshot.connection_history[history_start..]
+        .iter()
+        .map(|entry| ConnectionTransition {
+            ts: entry.ts,
+            state: normalize_connection_state(&entry.state).to_string(),
+        })
+        .collect();
+
+    let log_start = snapshot
+        .diagnostic_log
+        .len()
+        .saturating_sub(MAX_DIAGNOSTIC_LOG);
+    let diagnostic_log = snapshot.diagnostic_log[log_start..]
+        .iter()
+        .map(|entry| DiagnosticEntry {
+            ts: entry.ts,
+            line: sanitize_diagnostic_line(&entry.line),
+        })
+        .collect();
+
+    let report = DiagnosticsReport {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_channel,
+        os: std::env::consts::OS.to_string(),
+        os_version: snapshot.os_version.clone(),
+        arch: std::env::consts::ARCH.to_string(),
+        exported_at: snapshot.exported_at,
+        settings,
+        connection_state: normalize_connection_state(snapshot.connection_state).to_string(),
+        connection_history,
+        diagnostic_log,
+        counts: DiagnosticsCounts {
+            conversations_reported: snapshot.conversations_reported,
+            unread_total: snapshot.unread_total,
+            notifications_sent: snapshot.notifications_sent,
+            notifications_suppressed: snapshot.notifications_suppressed,
+        },
+    };
+
+    serde_json::to_string_pretty(&report)
 }
 
 // =============================================================================
@@ -944,12 +1303,13 @@ fn try_reload_main_window(app: &tauri::AppHandle, reason: &str) {
     let now = now_epoch_secs();
     let last = LAST_AUTO_RELOAD_SECS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < AUTO_RELOAD_COOLDOWN_SECS {
+        record_diagnostic_line(&format!("auto-reload skipped (cooldown): {reason}"));
         return;
     }
     LAST_AUTO_RELOAD_SECS.store(now, Ordering::Relaxed);
     #[cfg(debug_assertions)]
     eprintln!("[watchdog] reloading main window ({reason})");
-    let _ = reason;
+    record_diagnostic_line(&format!("auto-reload: {reason}"));
     eval_in_main(
         app,
         &format!(
@@ -1017,8 +1377,11 @@ fn deliver_os_notification(
 ) {
     if should_suppress_notification(&kind, current_paused_until(), now_epoch_secs_i64()) {
         ipc_log!("notification suppressed while paused: id={id}");
+        NOTIFICATIONS_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        record_diagnostic_line("notification suppressed (paused)");
         return;
     }
+    NOTIFICATIONS_SENT.fetch_add(1, Ordering::Relaxed);
     send_os_notification(app, id, title, body, kind);
 }
 
@@ -2185,9 +2548,12 @@ fn current_connection_state() -> String {
     resolve_connection_state(SESSION_YIELDED.load(Ordering::Relaxed), &page_state)
 }
 
-// Tells the popover, if it exists, the resolved connection state.
+// Tells the popover, if it exists, the resolved connection state, and records
+// any state transition in the bounded diagnostics ring.
 fn push_connection_state(app: &tauri::AppHandle) {
-    if let Ok(json) = serde_json::to_string(&current_connection_state()) {
+    let state = current_connection_state();
+    record_connection_transition(&state);
+    if let Ok(json) = serde_json::to_string(&state) {
         eval_in_popover(
             app,
             &format!("window.__gmPopoverConnection && window.__gmPopoverConnection({json});"),
@@ -2421,11 +2787,67 @@ fn press_enter_key(app: tauri::AppHandle) -> bool {
     }
 }
 
-// Lets the page script write a line to the debug log (debug builds only).
+// Lets the page script write a line to the debug log and the bounded
+// diagnostics ring.
 #[tauri::command]
 fn log_page_diagnostic(message: String) {
     ipc_log!("page: {message}");
-    let _ = message;
+    record_diagnostic_line(&format!("page: {message}"));
+}
+
+// Writes a sanitized, issue-safe diagnostics JSON file to the app data
+// directory (next to takeover-dump.json) and reveals it in the OS file
+// manager. Returns the saved file path for display in the Settings window
+// (never included inside the JSON itself).
+#[tauri::command]
+fn export_diagnostics(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<String, String> {
+    if window.label() != SETTINGS_WINDOW {
+        return Err("diagnostics export is only available from Settings".to_string());
+    }
+    ipc_log!("export_diagnostics invoked");
+    let settings = load_settings(&app);
+    let connection_state = current_connection_state();
+    let connection_history: Vec<ConnectionTransition> = CONNECTION_HISTORY
+        .lock()
+        .map(|ring| ring.iter().cloned().collect())
+        .unwrap_or_default();
+    let diagnostic_log: Vec<DiagnosticEntry> = DIAGNOSTIC_LOG
+        .lock()
+        .map(|ring| ring.iter().cloned().collect())
+        .unwrap_or_default();
+    let conversations_reported = RECENT_CONVERSATIONS
+        .lock()
+        .map(|recent| recent.len())
+        .unwrap_or(0);
+    let snapshot = DiagnosticsSnapshot {
+        exported_at: now_epoch_secs(),
+        os_version: os_version_string(),
+        settings: &settings,
+        connection_state: &connection_state,
+        connection_history: &connection_history,
+        diagnostic_log: &diagnostic_log,
+        conversations_reported,
+        unread_total: LAST_UNREAD_COUNT.load(Ordering::Relaxed),
+        notifications_sent: NOTIFICATIONS_SENT.load(Ordering::Relaxed),
+        notifications_suppressed: NOTIFICATIONS_SUPPRESSED.load(Ordering::Relaxed),
+    };
+    let json = build_diagnostics_json(&snapshot)
+        .map_err(|e| format!("failed to serialize diagnostics: {e}"))?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to resolve app data directory: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create app data directory: {e}"))?;
+    let path = dir.join(DIAGNOSTICS_FILENAME);
+    std::fs::write(&path, json)
+        .map_err(|e| format!("failed to write diagnostics file: {e}"))?;
+    use tauri_plugin_opener::OpenerExt;
+    let _ = app.opener().reveal_item_in_dir(&path);
+    Ok(path.display().to_string())
 }
 
 #[tauri::command]
@@ -2474,15 +2896,20 @@ fn set_session_yielded(app: tauri::AppHandle, yielded: bool) {
             let main_focused = main_window(&app).is_some_and(|w| {
                 w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false)
             });
-            if !main_focused && SHOW_NOTIFICATIONS.load(Ordering::Relaxed) {
-                deliver_os_notification(
-                    &app,
-                    TAKEOVER_NOTIFICATION_ID.to_string(),
-                    format!("{APP_NAME} is open on another computer"),
-                    "Click to open and move the session here, or ignore to let the app sleep."
-                        .to_string(),
-                    NotificationKind::Takeover,
-                );
+            if !main_focused {
+                if SHOW_NOTIFICATIONS.load(Ordering::Relaxed) {
+                    deliver_os_notification(
+                        &app,
+                        TAKEOVER_NOTIFICATION_ID.to_string(),
+                        format!("{APP_NAME} is open on another computer"),
+                        "Click to open and move the session here, or ignore to let the app sleep."
+                            .to_string(),
+                        NotificationKind::Takeover,
+                    );
+                } else {
+                    NOTIFICATIONS_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+                    record_diagnostic_line("notification suppressed (disabled)");
+                }
             }
         }
     } else {
@@ -2503,6 +2930,8 @@ fn send_native_notification(
         "send_native_notification(id={id}, kind={kind}, can_reply={can_reply:?}, title={title})"
     );
     if !SHOW_NOTIFICATIONS.load(Ordering::Relaxed) {
+        NOTIFICATIONS_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        record_diagnostic_line("notification suppressed (disabled)");
         return;
     }
     let kind = if kind == "takeover" {
@@ -2759,6 +3188,7 @@ pub fn run() {
             prompt_takeover_session,
             press_enter_key,
             log_page_diagnostic,
+            export_diagnostics,
             set_recent_conversations,
             set_connection_state,
             get_popover_state,
@@ -4141,5 +4571,192 @@ mod tests {
             (-12 * 3_600..=14 * 3_600).contains(&offset),
             "offset={offset}"
         );
+    }
+
+    #[test]
+    fn diagnostics_report_serializes_expected_keys_and_excludes_secrets() {
+        // Synthetic state packed with planted secrets that must never appear in
+        // the exported public issue-report JSON.
+        let settings = Settings {
+            start_in_tray: true,
+            start_url: Some("https://corp.internal.example/messages?token=secret-token-xyz".to_string()),
+            show_notifications: true,
+            background_keep_alive: false,
+            theme: Some("dark".to_string()),
+            tray_popover: true,
+            quick_action: "🦄".to_string(),
+            main_window_size: Some(WindowSize {
+                width: 1111.0,
+                height: 777.0,
+                x: Some(1234.5),
+                y: Some(678.9),
+                maximized: false,
+            }),
+            launch_at_login: true,
+            paused_until: Some(2_000_000_000),
+        };
+        let synthetic_conversations = [RecentConversation {
+            title: "Alice SecretName".to_string(),
+            snippet: "Meet me at the secret vault, call +1-555-867-5309".to_string(),
+            time: "2 min".to_string(),
+            unread: true,
+            can_reply: true,
+            photo: "https://lh3.googleusercontent.com/secret-avatar".to_string(),
+        }];
+        let history = vec![
+            ConnectionTransition {
+                ts: 1_700_000_001,
+                state: "loading".to_string(),
+            },
+            ConnectionTransition {
+                ts: 1_700_000_005,
+                state: "connected".to_string(),
+            },
+        ];
+        let logs = vec![
+            DiagnosticEntry {
+                ts: 1_700_000_010,
+                line: "page: send failed: box=TEXTAREA path=/Users/secretuser/Library/Application Support/com.googleMessages.app".to_string(),
+            },
+            DiagnosticEntry {
+                ts: 1_700_000_020,
+                line: r"auto-reload: stalled connection (C:\Users\winsecret\AppData\Roaming\gm)".to_string(),
+            },
+            DiagnosticEntry {
+                ts: 1_700_000_030,
+                line: "notification suppressed (paused)".to_string(),
+            },
+        ];
+        let snapshot = DiagnosticsSnapshot {
+            exported_at: 1_700_000_100,
+            os_version: "TestOS 1.0".to_string(),
+            settings: &settings,
+            connection_state: "connected",
+            connection_history: &history,
+            diagnostic_log: &logs,
+            conversations_reported: synthetic_conversations.len(),
+            unread_total: 4,
+            notifications_sent: 12,
+            notifications_suppressed: 3,
+        };
+
+        let json = build_diagnostics_json(&snapshot).expect("diagnostics serializes");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+
+        // Expected metadata & top-level keys.
+        assert_eq!(parsed["app_version"], env!("CARGO_PKG_VERSION"));
+        assert!(matches!(
+            parsed["build_channel"].as_str(),
+            Some("debug" | "release")
+        ));
+        assert_eq!(parsed["os"], std::env::consts::OS);
+        assert_eq!(parsed["os_version"], "TestOS 1.0");
+        assert_eq!(parsed["arch"], std::env::consts::ARCH);
+        assert_eq!(parsed["exported_at"], 1_700_000_100);
+        assert_eq!(parsed["connection_state"], "connected");
+
+        // Effective non-identifying settings (booleans/enums & presence flags only).
+        let s = &parsed["settings"];
+        assert_eq!(s["start_in_tray"], true);
+        assert_eq!(s["launch_at_login"], true);
+        assert_eq!(s["show_notifications"], true);
+        assert_eq!(s["background_keep_alive"], false);
+        assert_eq!(s["tray_popover"], true);
+        assert_eq!(s["theme"], "dark");
+        assert_eq!(s["quick_action_configured"], true);
+        assert_eq!(s["has_custom_start_url"], true);
+        assert_eq!(s["has_saved_window_geometry"], true);
+        assert_eq!(s["notifications_paused"], true);
+
+        // History, logs, and counts.
+        assert_eq!(parsed["connection_history"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["connection_history"][0]["state"], "loading");
+        assert_eq!(parsed["connection_history"][1]["ts"], 1_700_000_005);
+        assert_eq!(parsed["diagnostic_log"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed["counts"]["conversations_reported"], 1);
+        assert_eq!(parsed["counts"]["unread_total"], 4);
+        assert_eq!(parsed["counts"]["notifications_sent"], 12);
+        assert_eq!(parsed["counts"]["notifications_suppressed"], 3);
+
+        // Planted secrets must NEVER appear anywhere in the output.
+        for forbidden in [
+            "Alice SecretName",
+            "Meet me at the secret vault",
+            "555-867-5309",
+            "867-5309",
+            "secret-avatar",
+            "secret-token-xyz",
+            "corp.internal",
+            "🦄",
+            "1234.5",
+            "678.9",
+            "1111",
+            "777",
+            "secretuser",
+            "winsecret",
+            "takeover-dump",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "diagnostics JSON must never contain {forbidden:?}; got:\n{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_rings_enforce_bounds_deduplicate_and_scrub_paths() {
+        // Connection ring: deduplicates consecutive states, normalizes unknown, caps at 20.
+        let mut conn = VecDeque::new();
+        push_connection_transition(&mut conn, 1, "loading");
+        push_connection_transition(&mut conn, 2, "loading");
+        assert_eq!(conn.len(), 1);
+        push_connection_transition(&mut conn, 3, "not-a-valid-state");
+        assert_eq!(conn.back().unwrap().state, "");
+        for i in 0..25u64 {
+            let state = if i % 2 == 0 { "connected" } else { "offline" };
+            push_connection_transition(&mut conn, 10 + i, state);
+        }
+        assert_eq!(conn.len(), MAX_CONNECTION_HISTORY);
+        assert_eq!(conn.front().unwrap().ts, 15);
+        assert_eq!(conn.back().unwrap().ts, 34);
+
+        // Diagnostic log ring: caps at 50, scrubs user home paths, strips newlines.
+        let mut logs = VecDeque::new();
+        push_diagnostic_line(
+            &mut logs,
+            1,
+            "page: err at /Users/alice/foo and /home/bob/bar and C:\\Users\\carol\\baz\nnext",
+        );
+        assert_eq!(logs.len(), 1);
+        let line = &logs[0].line;
+        assert!(!line.contains("alice"), "macOS user leaked: {line}");
+        assert!(!line.contains("bob"), "Linux user leaked: {line}");
+        assert!(!line.contains("carol"), "Windows user leaked: {line}");
+        assert!(!line.contains('\n'), "newline not stripped: {line}");
+        assert!(line.contains("/Users/<redacted>/foo"));
+        assert!(line.contains("/home/<redacted>/bar"));
+        assert!(line.contains(r"C:\Users\<redacted>\baz"));
+
+        for i in 0..60u64 {
+            push_diagnostic_line(&mut logs, 100 + i, &format!("event-{i}"));
+        }
+        assert_eq!(logs.len(), MAX_DIAGNOSTIC_LOG);
+        assert_eq!(logs.front().unwrap().line, "event-10");
+        assert_eq!(logs.back().unwrap().line, "event-59");
+    }
+
+    #[test]
+    fn diagnostics_os_release_parser_extracts_pretty_name_without_host_info() {
+        let fedora = "NAME=\"Fedora Linux\"\nVERSION_ID=41\nPRETTY_NAME=\"Fedora Linux 41 (Workstation Edition)\"\n";
+        assert_eq!(
+            parse_os_release(fedora).as_deref(),
+            Some("Fedora Linux 41 (Workstation Edition)")
+        );
+        let fallback = "NAME=\"Alpine Linux\"\nVERSION_ID=3.20\n";
+        assert_eq!(
+            parse_os_release(fallback).as_deref(),
+            Some("Alpine Linux 3.20")
+        );
+        assert_eq!(parse_os_release(""), None);
     }
 }

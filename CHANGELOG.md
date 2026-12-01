@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **"Save diagnostics…" in Settings for issue reports:** Settings now includes
+  a **Diagnostics** section with a **Save diagnostics…** button that writes
+  `diagnostics.json` into the app data directory (next to `takeover-dump.json`)
+  and reveals it in the OS file manager so it can be attached to a public bug
+  report. The file contains the app version, build channel, OS/version/arch,
+  non-identifying effective settings (booleans/enums and presence flags only),
+  the last 20 connection-state transitions, the last 50 sanitized diagnostic
+  log lines (page diagnostics, notification-suppressed markers, auto-reload
+  events), and session counts only (conversations reported, unread total,
+  notifications sent/suppressed). Message text, contact names, phone numbers,
+  conversation titles, custom start URLs, custom quick-action emoji values,
+  window coordinates, tokens, the takeover dump, and user home-directory paths
+  are never written.
 - **Pause notifications (1 hour / until tomorrow) from the tray popover:** the
   popover footer now offers **Pause notifications** for **1 hour** or **Until
   tomorrow** (local 08:00, or the next day at 08:00 once past 08:00). Starting a

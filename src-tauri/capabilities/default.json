@@ -32,6 +32,7 @@
     "allow-prompt-takeover-session",
     "allow-press-enter-key",
     "allow-log-page-diagnostic",
+    "allow-export-diagnostics",
     "allow-set-recent-conversations",
     "allow-set-connection-state",
     "allow-get-popover-state",

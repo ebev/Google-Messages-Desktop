@@ -1,5 +1,52 @@
 # TODO
 
+## v2.0 — Diagnostics export ("Save diagnostics…" for public issue reports)
+
+- [x] **UI & save flow:** Settings (`frontend/settings.html`) has a
+  **Diagnostics** section with a **Save diagnostics…** button that invokes the
+  Rust `export_diagnostics` command (registered in `lib.rs`, `build.rs`, and
+  `capabilities/default.json`, and restricted to the `settings` window). Because
+  `tauri-plugin-dialog` is not a dependency, the export follows the existing
+  app-data pattern (mirroring `write_takeover_dump`): Rust writes
+  `diagnostics.json` into `app_data_dir()` (macOS:
+  `~/Library/Application Support/com.googleMessages.app/diagnostics.json`;
+  Windows: `%APPDATA%\com.googleMessages.app\diagnostics.json`; Linux:
+  `~/.local/share/com.googleMessages.app/diagnostics.json`), reveals the file
+  in the OS file manager via `tauri-plugin-opener`, and displays the saved path
+  in the Settings window.
+- [x] **What `diagnostics.json` contains:**
+  - `app_version` (from `CARGO_PKG_VERSION`), `build_channel` (`debug` /
+    `release`), `os`, `os_version` (e.g. `sw_vers`, `/etc/os-release`, or
+    `cmd /C ver` — no hostname), `arch`, and `exported_at` (Unix epoch secs).
+  - Effective non-identifying `settings`: `start_in_tray`, `launch_at_login`,
+    `show_notifications`, `background_keep_alive`, `tray_popover`, `theme`
+    (`system` / `light` / `dark`), `quick_action_configured` (presence only),
+    `has_custom_start_url` (presence only), `has_saved_window_geometry`
+    (presence only), and `notifications_paused`.
+  - Current `connection_state` and `connection_history`: bounded ring of the
+    last 20 deduplicated `{ ts, state }` transitions (validated against
+    `CONNECTION_STATES`).
+  - `diagnostic_log`: bounded ring of the last 50 `{ ts, line }` entries from
+    `log_page_diagnostic`, notification-suppressed markers (paused/disabled —
+    never notification IDs or titles), and watchdog auto-reload events, with
+    control characters flattened and user home-directory paths redacted
+    (`/Users/<redacted>`, `/home/<redacted>`, `C:\Users\<redacted>`).
+  - Session `counts` only: `conversations_reported`, `unread_total`,
+    `notifications_sent`, and `notifications_suppressed`.
+- [x] **What `diagnostics.json` deliberately excludes:** message text/snippets,
+  contact names, phone numbers, conversation titles, contact photos, custom
+  `start_url` values, custom `quick_action` emoji values, window geometry
+  coordinates/sizes, `takeover-dump.json` (kept as a separate file), auth
+  tokens, and any file paths containing the OS username.
+- [ ] **Device checks:**
+  - Open **Settings** → **Diagnostics** → click **Save diagnostics…** →
+    `diagnostics.json` is written in the app data directory and revealed in the
+    file manager.
+  - Open `diagnostics.json` → valid JSON containing `app_version`, `os_version`,
+    `settings`, `connection_history`, `diagnostic_log`, and `counts`.
+  - Grep `diagnostics.json` for known contact names, phone numbers, recent
+    message text, custom URLs, and OS username → zero matches.
+
 ## v2.0 — Pause notifications from the tray popover
 
 - [x] **Controls & persistence:** tray popover footer offers **Pause
