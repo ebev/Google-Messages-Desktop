@@ -112,10 +112,16 @@ const MAX_DIAGNOSTIC_LOG: usize = 50;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 300;
 const DIAGNOSTICS_FILENAME: &str = "diagnostics.json";
 
+// Compile-time build identity embedded by build.rs (git short SHA + UTC date).
+const BUILD_SHA: &str = env!("GIT_SHA");
+const BUILD_DATE: &str = env!("BUILD_DATE");
+
 // Update check against the GitHub Releases API (check-only; no auto-download
 // or in-place install while builds are ad-hoc signed).
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/latest";
+const RELEASES_LIST_URL: &str =
+    "https://api.github.com/repos/ebev/Google-Messages-Desktop/releases?per_page=10";
 const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(3);
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELEASE_RESPONSE_BYTES: u64 = 256 * 1024;
@@ -195,6 +201,7 @@ static SHOW_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
 static BACKGROUND_KEEP_ALIVE: AtomicBool = AtomicBool::new(true);
 static TRAY_POPOVER: AtomicBool = AtomicBool::new(true);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static UPDATE_CHANNEL_PRERELEASE: AtomicBool = AtomicBool::new(false);
 // Ensures the automatic startup update check runs at most once per app launch.
 static STARTUP_UPDATE_CHECK_DONE: AtomicBool = AtomicBool::new(false);
 // In-memory cache of the most recent successful update check result.
@@ -331,6 +338,27 @@ const COPY_CODE_LABEL: &str = "Copy code";
 // Decoded icon pixels: (RGBA bytes, width, height).
 type IconData = (Vec<u8>, u32, u32);
 
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum UpdateChannel {
+    #[default]
+    Stable,
+    Prerelease,
+}
+
+impl<'de> Deserialize<'de> for UpdateChannel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(match raw.as_deref() {
+            Some("prerelease") => Self::Prerelease,
+            _ => Self::Stable,
+        })
+    }
+}
+
 // User-facing settings, persisted to settings.json in the app config dir.
 // (Launch-at-login is tracked by the autostart plugin's own OS state, so it is
 // not duplicated here.)
@@ -362,6 +390,8 @@ struct Settings {
     paused_until: Option<i64>,
     /// When true, checks GitHub Releases once on startup for a newer version.
     check_updates: bool,
+    /// Release channel checked for updates: "stable" (default) or "prerelease".
+    update_channel: UpdateChannel,
 }
 
 impl Default for Settings {
@@ -381,6 +411,7 @@ impl Default for Settings {
             launch_at_login: false,
             paused_until: None,
             check_updates: true,
+            update_channel: UpdateChannel::Stable,
         }
     }
 }
@@ -390,16 +421,20 @@ struct ReleaseInfo {
     tag_name: String,
     version: String,
     html_url: String,
+    prerelease: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct UpdateStatus {
     current_version: String,
+    build_sha: String,
+    build_date: String,
     /// One of: "unchecked", "up_to_date", "update_available", or "error".
     status: String,
     latest_version: Option<String>,
     release_url: Option<String>,
+    is_prerelease: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -449,6 +484,8 @@ struct DiagnosticsCounts {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct DiagnosticsReport {
     app_version: String,
+    build_sha: String,
+    build_date: String,
     build_channel: String,
     os: String,
     os_version: String,
@@ -739,6 +776,8 @@ fn build_diagnostics_json(snapshot: &DiagnosticsSnapshot<'_>) -> Result<String, 
 
     let report = DiagnosticsReport {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_sha: BUILD_SHA.to_string(),
+        build_date: BUILD_DATE.to_string(),
         build_channel,
         os: std::env::consts::OS.to_string(),
         os_version: snapshot.os_version.clone(),
@@ -1032,6 +1071,36 @@ fn parse_start_url(value: &str) -> Option<tauri::Url> {
         .filter(|url| matches!(url.scheme(), "http" | "https"))
 }
 
+fn current_update_channel() -> UpdateChannel {
+    if UPDATE_CHANNEL_PRERELEASE.load(Ordering::Relaxed) {
+        UpdateChannel::Prerelease
+    } else {
+        UpdateChannel::Stable
+    }
+}
+
+fn set_update_channel_flag(channel: UpdateChannel) {
+    UPDATE_CHANNEL_PRERELEASE.store(channel == UpdateChannel::Prerelease, Ordering::Relaxed);
+}
+
+fn make_update_status(
+    current_version: &str,
+    status: &str,
+    latest_version: Option<String>,
+    release_url: Option<String>,
+    is_prerelease: bool,
+) -> UpdateStatus {
+    UpdateStatus {
+        current_version: current_version.to_string(),
+        build_sha: BUILD_SHA.to_string(),
+        build_date: BUILD_DATE.to_string(),
+        status: status.to_string(),
+        latest_version,
+        release_url,
+        is_prerelease,
+    }
+}
+
 // Mirrors the settings that have live runtime flags into their atomics and
 // re-syncs the OS keep-alive assertion.
 fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
@@ -1039,6 +1108,7 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
     BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
     TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
     CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
+    set_update_channel_flag(settings.update_channel);
     set_paused_until_state(settings.paused_until);
     sync_os_keep_alive(app);
     // The quick-action emoji is part of the registered notification buttons,
@@ -1051,6 +1121,13 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
 // Update check (check-only; opens GitHub Releases page via opener plugin)
 // =============================================================================
 
+fn update_check_url_for_channel(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => LATEST_RELEASE_URL,
+        UpdateChannel::Prerelease => RELEASES_LIST_URL,
+    }
+}
+
 fn strip_version_prefix(version: &str) -> &str {
     let trimmed = version.trim();
     trimmed
@@ -1059,70 +1136,198 @@ fn strip_version_prefix(version: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-// Parses a semver-ish string (e.g. "v2.0.0", "1.6.1", "v2.1.0-rc.1") into
-// numeric components, stripping a single leading v/V and ignoring any
-// pre-release ("-...") or build ("+...") suffix.
-fn parse_version_components(version: &str) -> Option<Vec<u64>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreId {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower
+            // precedence than non-numeric identifiers.
+            (Self::Numeric(_), Self::AlphaNum(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, Eq)]
+struct SemVer {
+    core: Vec<u64>,
+    pre: Vec<PreId>,
+}
+
+impl SemVer {
+    fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
+impl PartialEq for SemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let len = self.core.len().max(other.core.len());
+        for i in 0..len {
+            let a = self.core.get(i).copied().unwrap_or(0);
+            let b = other.core.get(i).copied().unwrap_or(0);
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        // SemVer 2.0.0 §11.3–11.4: a pre-release version has lower precedence
+        // than a normal version; two pre-release versions compare identifier by
+        // identifier (shorter prefix has lower precedence).
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => self.pre.cmp(&other.pre),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// Parses a SemVer string (e.g. "v2.0.0", "1.6.1", "v2.1.0-beta.2+sha.abc"),
+// stripping a single leading v/V, preserving pre-release identifiers for
+// precedence comparison, and ignoring build metadata ("+...").
+fn parse_semver(version: &str) -> Option<SemVer> {
     let stripped = strip_version_prefix(version);
-    let core = stripped.split(['-', '+']).next().unwrap_or("");
-    if core.is_empty() {
+    let without_build = stripped.split('+').next().unwrap_or("");
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    if core_str.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
-    for segment in core.split('.') {
+    let mut core = Vec::new();
+    for segment in core_str.split('.') {
         if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        parts.push(segment.parse::<u64>().ok()?);
+        core.push(segment.parse::<u64>().ok()?);
     }
-    Some(parts)
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        if p.is_empty() {
+            return None;
+        }
+        for ident in p.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                pre.push(PreId::Numeric(ident.parse::<u64>().ok()?));
+            } else {
+                pre.push(PreId::AlphaNum(ident.to_string()));
+            }
+        }
+    }
+    Some(SemVer { core, pre })
 }
 
 // Returns true only when `candidate` is strictly newer than `current` by
-// numeric component comparison (missing trailing components compare as 0).
+// SemVer precedence (numeric components first, then pre-release identifiers).
 fn is_newer_version(current: &str, candidate: &str) -> bool {
-    let (Some(cur), Some(cand)) = (
-        parse_version_components(current),
-        parse_version_components(candidate),
-    ) else {
+    let (Some(cur), Some(cand)) = (parse_semver(current), parse_semver(candidate)) else {
         return false;
     };
-    let len = cur.len().max(cand.len());
-    for i in 0..len {
-        let a = cur.get(i).copied().unwrap_or(0);
-        let b = cand.get(i).copied().unwrap_or(0);
-        if b != a {
-            return b > a;
-        }
-    }
-    false
+    cand > cur
 }
 
 #[derive(Deserialize)]
-struct GitHubLatestRelease {
+struct GitHubRelease {
     tag_name: Option<String>,
     html_url: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
-fn parse_latest_release_json(body: &str) -> Option<ReleaseInfo> {
-    let parsed: GitHubLatestRelease = serde_json::from_str(body).ok()?;
-    let tag_name = parsed.tag_name?.trim().to_string();
+fn parse_github_release(raw: &GitHubRelease) -> Option<(ReleaseInfo, SemVer)> {
+    if raw.draft {
+        return None;
+    }
+    let tag_name = raw.tag_name.as_deref()?.trim().to_string();
     // Reject non-version tags (e.g. rolling "snapshots").
-    parse_version_components(&tag_name)?;
+    let semver = parse_semver(&tag_name)?;
     let version = strip_version_prefix(&tag_name).to_string();
-    let html_url = parsed.html_url?.trim().to_string();
+    let html_url = raw.html_url.as_deref()?.trim().to_string();
     let validated_url = html_url
         .parse::<tauri::Url>()
         .ok()
         .filter(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()))?;
-    Some(ReleaseInfo {
-        tag_name,
-        version,
-        html_url: validated_url.to_string(),
-    })
+    let prerelease = raw.prerelease || semver.is_prerelease();
+    Some((
+        ReleaseInfo {
+            tag_name,
+            version,
+            html_url: validated_url.to_string(),
+            prerelease,
+        },
+        semver,
+    ))
 }
 
-fn fetch_latest_release_from(url: &str) -> Result<ReleaseInfo, String> {
+fn parse_latest_release_json(body: &str) -> Option<ReleaseInfo> {
+    let parsed: GitHubRelease = serde_json::from_str(body).ok()?;
+    let (info, _) = parse_github_release(&parsed)?;
+    if info.prerelease {
+        return None;
+    }
+    Some(info)
+}
+
+fn select_release_for_channel(
+    releases: &[GitHubRelease],
+    channel: UpdateChannel,
+) -> Option<ReleaseInfo> {
+    releases
+        .iter()
+        .filter_map(parse_github_release)
+        .filter(|(info, _)| match channel {
+            UpdateChannel::Stable => !info.prerelease,
+            UpdateChannel::Prerelease => true,
+        })
+        .max_by(|(_, a), (_, b)| a.cmp(b))
+        .map(|(info, _)| info)
+}
+
+// Parses a GitHub `/releases` JSON array and selects the highest version
+// eligible for `channel`. Returns Err on malformed JSON, Ok(None) when valid
+// JSON contains no eligible release for `channel`.
+fn parse_releases_json(body: &str, channel: UpdateChannel) -> Result<Option<ReleaseInfo>, String> {
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(body).map_err(|_| "unrecognized release response".to_string())?;
+    Ok(select_release_for_channel(&releases, channel))
+}
+
+fn fetch_release_from(url: &str, channel: UpdateChannel) -> Result<Option<ReleaseInfo>, String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(UPDATE_CHECK_TIMEOUT))
         .user_agent(UPDATE_CHECK_USER_AGENT)
@@ -1139,31 +1344,50 @@ fn fetch_latest_release_from(url: &str) -> Result<ReleaseInfo, String> {
         .limit(MAX_RELEASE_RESPONSE_BYTES)
         .read_to_string()
         .map_err(|e| format!("read error: {e}"))?;
-    parse_latest_release_json(&body).ok_or_else(|| "unrecognized release response".to_string())
+    if body.trim_start().starts_with('[') {
+        parse_releases_json(&body, channel)
+    } else {
+        parse_latest_release_json(&body)
+            .map(Some)
+            .ok_or_else(|| "unrecognized release response".to_string())
+    }
 }
 
-// Performs an update check against `url` comparing against `current_version`.
-// Never fails the app on network or parse errors: logs a diagnostic line and
-// returns None.
-fn check_update_against(url: &str, current_version: &str) -> Option<UpdateStatus> {
-    match fetch_latest_release_from(url) {
-        Ok(info) => {
+// Performs an update check against `url` comparing against `current_version`
+// under `channel`. Never fails the app on network or parse errors: logs a
+// diagnostic line and returns None.
+fn check_update_against(
+    url: &str,
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Option<UpdateStatus> {
+    match fetch_release_from(url, channel) {
+        Ok(Some(info)) => {
             if is_newer_version(current_version, &info.version) {
-                Some(UpdateStatus {
-                    current_version: current_version.to_string(),
-                    status: "update_available".to_string(),
-                    latest_version: Some(info.version),
-                    release_url: Some(info.html_url),
-                })
+                Some(make_update_status(
+                    current_version,
+                    "update_available",
+                    Some(info.version),
+                    Some(info.html_url),
+                    info.prerelease,
+                ))
             } else {
-                Some(UpdateStatus {
-                    current_version: current_version.to_string(),
-                    status: "up_to_date".to_string(),
-                    latest_version: Some(info.version),
-                    release_url: None,
-                })
+                Some(make_update_status(
+                    current_version,
+                    "up_to_date",
+                    Some(info.version),
+                    None,
+                    info.prerelease,
+                ))
             }
         }
+        Ok(None) => Some(make_update_status(
+            current_version,
+            "up_to_date",
+            None,
+            None,
+            false,
+        )),
         Err(err) => {
             ipc_log!("update check failed: {err}");
             record_diagnostic_line(&format!("update check failed: {err}"));
@@ -1178,12 +1402,7 @@ fn cached_update_status() -> UpdateStatus {
             return status.clone();
         }
     }
-    UpdateStatus {
-        current_version: env!("CARGO_PKG_VERSION").to_string(),
-        status: "unchecked".to_string(),
-        latest_version: None,
-        release_url: None,
-    }
+    make_update_status(env!("CARGO_PKG_VERSION"), "unchecked", None, None, false)
 }
 
 // Fire-and-forget startup update check, delayed a few seconds after launch.
@@ -1201,7 +1420,9 @@ fn start_startup_update_check() {
         if !CHECK_UPDATES.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(status) = check_update_against(LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION")) {
+        let channel = current_update_channel();
+        let url = update_check_url_for_channel(channel);
+        if let Some(status) = check_update_against(url, env!("CARGO_PKG_VERSION"), channel) {
             if status.status == "update_available" {
                 if let Some(ver) = status.latest_version.as_deref() {
                     record_diagnostic_line(&format!("update available: v{ver}"));
@@ -3314,6 +3535,11 @@ fn set_settings(app: tauri::AppHandle, mut settings: Settings) {
         let _ = mgr.disable();
     }
     save_settings(&app, &settings);
+    if settings.update_channel != stored.update_channel {
+        if let Ok(mut guard) = LAST_UPDATE_CHECK.lock() {
+            *guard = None;
+        }
+    }
 
     // Apply what can take effect immediately. (start_url and start_in_tray
     // naturally apply on next launch.)
@@ -3451,13 +3677,19 @@ fn get_update_status(window: tauri::WebviewWindow) -> Result<UpdateStatus, Strin
 // updating the in-memory cache on success. Never fails the app on network
 // errors; returns status "error" quietly instead.
 #[tauri::command]
-async fn check_for_updates(window: tauri::WebviewWindow) -> Result<UpdateStatus, String> {
+async fn check_for_updates(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<UpdateStatus, String> {
     if window.label() != SETTINGS_WINDOW {
         return Err("update checks are only available from Settings".to_string());
     }
     ipc_log!("check_for_updates invoked");
-    let result = tauri::async_runtime::spawn_blocking(|| {
-        check_update_against(LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION"))
+    let channel = load_settings(&app).update_channel;
+    set_update_channel_flag(channel);
+    let url = update_check_url_for_channel(channel);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        check_update_against(url, env!("CARGO_PKG_VERSION"), channel)
     })
     .await
     .ok()
@@ -3468,12 +3700,13 @@ async fn check_for_updates(window: tauri::WebviewWindow) -> Result<UpdateStatus,
         }
         return Ok(status);
     }
-    Ok(UpdateStatus {
-        current_version: env!("CARGO_PKG_VERSION").to_string(),
-        status: "error".to_string(),
-        latest_version: None,
-        release_url: None,
-    })
+    Ok(make_update_status(
+        env!("CARGO_PKG_VERSION"),
+        "error",
+        None,
+        None,
+        false,
+    ))
 }
 
 #[tauri::command]
@@ -3754,6 +3987,7 @@ pub fn run() {
             BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
             TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
             CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
+            set_update_channel_flag(settings.update_channel);
             set_paused_until_state(settings.paused_until);
             #[cfg(target_os = "macos")]
             macos_native::init_notifications(&handle, &settings);
@@ -5875,6 +6109,7 @@ mod tests {
             launch_at_login: true,
             paused_until: Some(2_000_000_000),
             check_updates: true,
+            update_channel: UpdateChannel::Stable,
         };
         let synthetic_conversations = [RecentConversation {
             title: "Alice SecretName".to_string(),
@@ -5927,6 +6162,14 @@ mod tests {
 
         // Expected metadata & top-level keys.
         assert_eq!(parsed["app_version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            parsed["build_sha"].as_str().is_some_and(|s| !s.is_empty()),
+            "diagnostics JSON must include non-empty build_sha"
+        );
+        assert!(
+            parsed["build_date"].as_str().is_some_and(|s| !s.is_empty()),
+            "diagnostics JSON must include non-empty build_date"
+        );
         assert!(matches!(
             parsed["build_channel"].as_str(),
             Some("debug" | "release")
@@ -6063,9 +6306,9 @@ mod tests {
         assert!(is_newer_version("2.0.0", "v2.0.1"));
         assert!(is_newer_version("2.0", "v2.0.1"));
 
-        // Pre-release / build metadata suffixes ignored for numeric compare
+        // Pre-release sorts before its release; build metadata ignored
         assert!(!is_newer_version("2.0.0", "v2.0.0-rc.1"));
-        assert!(!is_newer_version("2.0.0-beta.1", "v2.0.0"));
+        assert!(is_newer_version("2.0.0-beta.1", "v2.0.0"));
         assert!(is_newer_version("1.6.1", "v2.0.0-rc.1"));
         assert!(is_newer_version("2.0.0", "v2.1.0-alpha.2+build.9"));
 
@@ -6074,6 +6317,71 @@ mod tests {
         assert!(!is_newer_version("1.6.1", ""));
         assert!(!is_newer_version("1.6.1", "v"));
         assert!(!is_newer_version("1.6.1", "vv2.0.0"));
+    }
+
+    #[test]
+    fn update_version_compare_semver_prerelease_precedence() {
+        // Exhaustive SemVer 2.0.0 precedence chain (strictly ascending).
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "2.0.0-alpha.1",
+            "2.0.0-beta.1",
+            "2.0.0-beta.2",
+            "2.0.0-beta.10",
+            "2.0.0-rc.1",
+            "2.0.0",
+            "2.1.0-1",
+            "2.1.0-alpha",
+            "2.1.0-beta.1",
+            "2.1.0-beta.2",
+            "2.1.0-beta.10",
+            "2.1.0-rc.1",
+            "2.1.0",
+        ];
+        for (i, &a) in chain.iter().enumerate() {
+            for (j, &b) in chain.iter().enumerate() {
+                let expected = i < j;
+                assert_eq!(
+                    is_newer_version(a, b),
+                    expected,
+                    "is_newer_version({a:?}, {b:?}) should be {expected}"
+                );
+                // Leading 'v' prefix on candidate must not change precedence.
+                let vb = format!("v{b}");
+                assert_eq!(
+                    is_newer_version(a, &vb),
+                    expected,
+                    "is_newer_version({a:?}, {vb:?}) should be {expected}"
+                );
+            }
+        }
+
+        // Build metadata is ignored for precedence.
+        assert!(!is_newer_version("2.1.0+build.1", "2.1.0+build.2"));
+        assert!(!is_newer_version("2.1.0+build.1", "2.1.0"));
+        assert!(!is_newer_version("2.1.0", "2.1.0+build.1"));
+        assert!(!is_newer_version(
+            "2.1.0-beta.1+sha.abc",
+            "2.1.0-beta.1+sha.def"
+        ));
+        assert!(is_newer_version(
+            "2.1.0-beta.1+sha.zzz",
+            "2.1.0-beta.2+sha.aaa"
+        ));
+        assert!(is_newer_version("2.1.0-beta.2+sha.999", "2.1.0+build.1"));
+
+        // Malformed pre-release tags are rejected cleanly.
+        assert!(!is_newer_version("2.0.0", "2.1.0-"));
+        assert!(!is_newer_version("2.0.0", "2.1.0-alpha..1"));
+        assert!(!is_newer_version("2.0.0", "2.1.0-.alpha"));
+        assert!(!is_newer_version("2.0.0", "2.1.0-beta 1"));
     }
 
     #[test]
@@ -6120,7 +6428,10 @@ mod tests {
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
         let dead_url = format!("http://127.0.0.1:{closed_port}/releases/latest");
-        assert_eq!(check_update_against(&dead_url, "1.6.1"), None);
+        assert_eq!(
+            check_update_against(&dead_url, "1.6.1", UpdateChannel::Stable),
+            None
+        );
         let has_diag = DIAGNOSTIC_LOG
             .lock()
             .unwrap()
@@ -6141,7 +6452,10 @@ mod tests {
             }
         });
         let err_url = format!("http://127.0.0.1:{err_port}/releases/latest");
-        assert_eq!(check_update_against(&err_url, "1.6.1"), None);
+        assert_eq!(
+            check_update_against(&err_url, "1.6.1", UpdateChannel::Stable),
+            None
+        );
         let _ = err_handle.join();
 
         // 3. Canned 200 OK with a fabricated newer tag: returns update_available + User-Agent sent.
@@ -6165,10 +6479,14 @@ mod tests {
             req_text
         });
         let ok_url = format!("http://127.0.0.1:{ok_port}/releases/latest");
-        let status = check_update_against(&ok_url, "1.6.1").expect("newer tag detected");
+        let status = check_update_against(&ok_url, "1.6.1", UpdateChannel::Stable)
+            .expect("newer tag detected");
         assert_eq!(status.current_version, "1.6.1");
+        assert_eq!(status.build_sha, BUILD_SHA);
+        assert_eq!(status.build_date, BUILD_DATE);
         assert_eq!(status.status, "update_available");
         assert_eq!(status.latest_version.as_deref(), Some("9.9.9"));
+        assert!(!status.is_prerelease);
         assert_eq!(
             status.release_url.as_deref(),
             Some("https://github.com/ebev/Google-Messages-Desktop/releases/tag/v9.9.9")
@@ -6192,5 +6510,176 @@ mod tests {
         let json = serde_json::to_string(&disabled).expect("serializes");
         let loaded: Settings = serde_json::from_str(&json).expect("deserializes");
         assert!(!loaded.check_updates);
+    }
+
+    #[test]
+    fn settings_update_channel_defaults_to_stable_and_round_trips() {
+        let older: Settings = serde_json::from_str("{}").expect("empty settings loads");
+        let older_val: serde_json::Value =
+            serde_json::to_value(&older).expect("settings serializes");
+        assert_eq!(older_val["update_channel"], "stable");
+
+        let pre: Settings =
+            serde_json::from_str(r#"{"update_channel":"prerelease"}"#).expect("loads prerelease");
+        let pre_val: serde_json::Value = serde_json::to_value(&pre).expect("serializes prerelease");
+        assert_eq!(pre_val["update_channel"], "prerelease");
+
+        // Unknown values gracefully fall back to stable without dropping other settings.
+        let bogus: Settings =
+            serde_json::from_str(r#"{"update_channel":"nightly","start_in_tray":true}"#)
+                .expect("unknown channel falls back");
+        assert!(bogus.start_in_tray);
+        let bogus_val: serde_json::Value = serde_json::to_value(&bogus).expect("serializes");
+        assert_eq!(bogus_val["update_channel"], "stable");
+    }
+
+    #[test]
+    fn build_identity_is_embedded_in_diagnostics_and_update_status() {
+        assert_eq!(BUILD_SHA, env!("GIT_SHA"));
+        assert_eq!(BUILD_DATE, env!("BUILD_DATE"));
+        assert!(!BUILD_SHA.is_empty());
+        assert!(!BUILD_DATE.is_empty());
+        // In a git checkout, BUILD_SHA is a short hex hash (not "unknown") and
+        // BUILD_DATE is YYYY-MM-DD.
+        assert_ne!(BUILD_SHA, "unknown");
+        assert!(
+            BUILD_SHA.chars().all(|c| c.is_ascii_hexdigit()),
+            "expected short git hex sha, got {BUILD_SHA:?}"
+        );
+        assert_eq!(
+            BUILD_DATE.len(),
+            10,
+            "expected YYYY-MM-DD, got {BUILD_DATE:?}"
+        );
+        assert_eq!(&BUILD_DATE[4..5], "-");
+        assert_eq!(&BUILD_DATE[7..8], "-");
+
+        let status = make_update_status("2.0.0", "unchecked", None, None, false);
+        assert_eq!(status.build_sha, BUILD_SHA);
+        assert_eq!(status.build_date, BUILD_DATE);
+    }
+
+    #[test]
+    fn update_channel_filtering_against_canned_releases_json() {
+        // Mixed canned /releases payload:
+        // - older maintenance stable listed first (must NOT beat newer version by array order)
+        // - draft v3.0.0 (always skipped)
+        // - non-semver rolling "snapshots" tag (always skipped)
+        // - non-https release URL v9.9.9 (always skipped)
+        // - prereleases v2.1.0-beta.2, v2.1.0-beta.10, v2.1.0-rc.1 (skipped on stable, compared numerically on prerelease)
+        // - stable v2.0.0
+        let canned = r#"[
+            {"tag_name":"v1.6.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v1.6.2","draft":false,"prerelease":false},
+            {"tag_name":"v3.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v3.0.0","draft":true,"prerelease":false},
+            {"tag_name":"snapshots","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/snapshots","draft":false,"prerelease":true},
+            {"tag_name":"v9.9.9","html_url":"http://insecure.example/release","draft":false,"prerelease":false},
+            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true},
+            {"tag_name":"v2.1.0-beta.10","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.10","draft":false,"prerelease":true},
+            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true},
+            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false}
+        ]"#;
+
+        // Stable skips all prereleases and picks the highest non-prerelease (v2.0.0).
+        let stable = parse_releases_json(canned, UpdateChannel::Stable)
+            .expect("valid JSON")
+            .expect("stable release found");
+        assert_eq!(stable.version, "2.0.0");
+        assert!(!stable.prerelease);
+        assert_eq!(
+            stable.html_url,
+            "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0"
+        );
+
+        // Pre-release sees prereleases too and picks the highest by semver (v2.1.0-rc.1).
+        let pre = parse_releases_json(canned, UpdateChannel::Prerelease)
+            .expect("valid JSON")
+            .expect("prerelease found");
+        assert_eq!(pre.version, "2.1.0-rc.1");
+        assert!(pre.prerelease);
+        assert_eq!(
+            pre.html_url,
+            "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1"
+        );
+
+        // When final v2.1.0 ships alongside v2.1.0-rc.1, Pre-release picks v2.1.0 (not prerelease).
+        let with_final = r#"[
+            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true},
+            {"tag_name":"v2.1.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0","draft":false,"prerelease":false}
+        ]"#;
+        let pre_final = parse_releases_json(with_final, UpdateChannel::Prerelease)
+            .expect("valid JSON")
+            .expect("final release beats rc");
+        assert_eq!(pre_final.version, "2.1.0");
+        assert!(!pre_final.prerelease);
+
+        // A release whose tag carries a prerelease suffix is treated as prerelease even if the
+        // GitHub `prerelease` boolean is false.
+        let untagged_pre = r#"[
+            {"tag_name":"v2.1.0-beta.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.1","draft":false,"prerelease":false}
+        ]"#;
+        assert_eq!(
+            parse_releases_json(untagged_pre, UpdateChannel::Stable).expect("valid JSON"),
+            None,
+            "stable skips semver prerelease tags even when GitHub flag is false"
+        );
+        let picked = parse_releases_json(untagged_pre, UpdateChannel::Prerelease)
+            .expect("valid JSON")
+            .expect("prerelease channel picks it");
+        assert_eq!(picked.version, "2.1.0-beta.1");
+        assert!(picked.prerelease);
+
+        // Malformed JSON errors cleanly.
+        assert!(parse_releases_json("not json", UpdateChannel::Prerelease).is_err());
+    }
+
+    #[test]
+    fn update_check_server_channel_filtering_stable_vs_prerelease() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let body = r#"[
+            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true},
+            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false}
+        ]"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().unwrap().port();
+        let body_owned = body.to_string();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_owned.len(),
+                        body_owned
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/releases?per_page=10");
+
+        // On Stable, running 2.0.0 ignores newer v2.1.0-beta.2 -> up_to_date.
+        let stable_status = check_update_against(&url, "2.0.0", UpdateChannel::Stable)
+            .expect("stable check succeeds");
+        assert_eq!(stable_status.status, "up_to_date");
+        assert_eq!(stable_status.latest_version.as_deref(), Some("2.0.0"));
+        assert!(!stable_status.is_prerelease);
+        assert_eq!(stable_status.release_url, None);
+
+        // On Pre-release, running 2.0.0 sees v2.1.0-beta.2 -> update_available with is_prerelease=true.
+        let pre_status = check_update_against(&url, "2.0.0", UpdateChannel::Prerelease)
+            .expect("prerelease check succeeds");
+        assert_eq!(pre_status.status, "update_available");
+        assert_eq!(pre_status.latest_version.as_deref(), Some("2.1.0-beta.2"));
+        assert!(pre_status.is_prerelease);
+        assert_eq!(
+            pre_status.release_url.as_deref(),
+            Some("https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2")
+        );
+
+        let _ = handle.join();
     }
 }

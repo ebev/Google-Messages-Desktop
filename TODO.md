@@ -39,6 +39,41 @@
     logs `mark_read: ok=true resolved=href …`).
   - Unpaired launch shows the signed-out state ("Not signed in") instead of
     "Connecting…", and pairing again returns to "Connected".
+## Unreleased — Build identity in UI + update channel (Stable / Pre-release)
+
+- [x] **Compile-time build identity (`GIT_SHA`, `BUILD_DATE`):**
+  `src-tauri/build.rs` reads `git rev-parse --short HEAD` (falling back to
+  `unknown` when git is unavailable) and the UTC build date (`YYYY-MM-DD`,
+  honouring `SOURCE_DATE_EPOCH` if set) and embeds them via `cargo:rustc-env`.
+  Settings → **Updates** renders `Version <CARGO_PKG_VERSION> · build <GIT_SHA> (<BUILD_DATE>)`,
+  and `diagnostics.json` includes `build_sha` and `build_date` next to
+  `app_version`.
+- [x] **Update channel (Stable / Pre-release) & SemVer comparison:**
+  `settings.json` persists `update_channel: "stable" | "prerelease"` (serde
+  default `"stable"`). **Stable** queries `releases/latest` (ignoring
+  pre-releases); **Pre-release** queries `releases?per_page=10` and picks the
+  highest SemVer version across stable releases and `-alpha`/`-beta`/`-rc`
+  pre-releases (numeric triple first, pre-releases sorting before their final
+  release, numeric identifiers compared numerically). Settings renders a
+  **Pre-release** badge alongside `Update available: vX.Y.Z` when the found
+  release is a pre-release, and clears stale status when switching channels.
+- [ ] **Future — In-place auto-updater still awaits signing:** check-only
+  update notifications + **Download** link to the GitHub release page remain
+  the active mechanism while builds are ad-hoc signed (`signingIdentity: "-"`
+  on macOS; unsigned NSIS on Windows). An in-place updater
+  (`tauri-plugin-updater`) still awaits signing (Developer ID / notarization on
+  macOS, Authenticode on Windows, and signed update keys/manifests).
+- [ ] **Device checks:**
+  - Open **Settings** → **Updates** → header line shows
+    `Version 2.0.0 · build <sha> (<date>)`; **Save diagnostics…** writes
+    matching `build_sha` and `build_date` next to `app_version`.
+  - With a newer pre-release published on GitHub (e.g. `v2.1.0-beta.1`) while
+    running `2.0.0`: **Stable** reports `"You're up to date"` (ignores the
+    pre-release).
+  - Switch **Update channel** to **Pre-release** and click **Check for updates**
+    → reports `"Update available: v2.1.0-beta.1"` with the **Pre-release** tag
+    and **Download** button opening the release page; switching back to
+    **Stable** clears the stale status and ignores the pre-release again.
 
 ## v2.0 — Mark read / Mark all read from the tray popover
 

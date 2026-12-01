@@ -547,6 +547,23 @@
         color: var(--success);
       }
 
+      .prerelease-tag {
+        display: inline-block;
+        margin-left: 6px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        vertical-align: baseline;
+        background: rgba(249, 171, 0, 0.18);
+        color: #b06000;
+      }
+
+      :root[data-scheme="dark"] .prerelease-tag {
+        background: rgba(249, 171, 0, 0.22);
+        color: #fdd663;
+      }
+
       .update-status[hidden],
       .btn[hidden] {
         display: none;
@@ -699,8 +716,23 @@
         chooseCustomEmoji(emoji);
       }
 
+      function setUpdateChannel(value) {
+        updateChannel = value === 'prerelease' ? 'prerelease' : 'stable';
+        if (!els.channelButtons) return;
+        els.channelButtons.forEach((btn) => {
+          const match = btn.getAttribute('data-channel-val') === updateChannel;
+          btn.classList.toggle('active', match);
+          btn.setAttribute('aria-checked', match ? 'true' : 'false');
+        });
+      }
+
       function readForm() {
-        const settings = { theme: theme, quick_action: quickAction, start_url: els.startUrl.value.trim() || null };
+        const settings = {
+          theme: theme,
+          quick_action: quickAction,
+          start_url: els.startUrl.value.trim() || null,
+          update_channel: updateChannel,
+        };
         TOGGLES.forEach(([id, key]) => {
           settings[key] = els[id].checked;
         });
@@ -714,17 +746,29 @@
         });
         setTheme(values.theme);
         setQuickAction(typeof values.quick_action === 'string' ? values.quick_action : DEFAULT_QUICK_ACTION);
+        setUpdateChannel(values.update_channel);
         els.startUrl.value = values.start_url || '';
+      }
+
+      function renderBuildIdentity() {
+        if (!els.updateCurrentVersion || !appVersionStr) return;
+        if (buildSha && buildDate) {
+          els.updateCurrentVersion.textContent =
+            'Version ' + appVersionStr + ' · build ' + buildSha + ' (' + buildDate + ')';
+        } else {
+          els.updateCurrentVersion.textContent = 'Version ' + appVersionStr;
+        }
       }
 
       // The version comes from the app itself, so it never needs editing here.
       async function showVersion() {
         try {
-          const version = 'v' + (await invoke('plugin:app|version'));
-          els.appVersion.textContent = version;
-          els.appVersion.hidden = false;
-          if (els.updateCurrentVersion) {
-            els.updateCurrentVersion.textContent = 'Current version: ' + version;
+          const raw = await invoke('plugin:app|version');
+          if (raw) {
+            appVersionStr = raw;
+            els.appVersion.textContent = 'v' + raw;
+            els.appVersion.hidden = false;
+            renderBuildIdentity();
           }
         } catch (e) {
           console.error('Failed to read app version:', e);
@@ -733,15 +777,23 @@
 
       function renderUpdateStatus(result) {
         const info = result || {};
-        if (info.currentVersion && els.updateCurrentVersion) {
-          els.updateCurrentVersion.textContent = 'Current version: v' + info.currentVersion;
-        }
+        if (info.currentVersion) appVersionStr = info.currentVersion;
+        if (info.buildSha) buildSha = info.buildSha;
+        if (info.buildDate) buildDate = info.buildDate;
+        renderBuildIdentity();
         updateReleaseUrl = null;
         if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = true;
         if (!els.updateStatus) return;
 
         if (info.status === 'update_available' && info.latestVersion) {
           els.updateStatus.textContent = 'Update available: v' + info.latestVersion;
+          if (info.isPrerelease) {
+            els.updateStatus.appendChild(document.createTextNode(' '));
+            const tag = document.createElement('span');
+            tag.className = 'prerelease-tag';
+            tag.textContent = 'Pre-release';
+            els.updateStatus.appendChild(tag);
+          }
           els.updateStatus.className = 'update-status available';
           els.updateStatus.hidden = false;
           if (typeof info.releaseUrl === 'string' && info.releaseUrl.startsWith('https://')) {
@@ -882,6 +934,17 @@
           });
         });
 
+        els.channelButtons = document.querySelectorAll('.seg-btn[data-channel-val]');
+        els.channelButtons.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const next = btn.getAttribute('data-channel-val');
+            if (next === updateChannel) return;
+            setUpdateChannel(next);
+            renderUpdateStatus({ status: 'unchecked' });
+            save();
+          });
+        });
+
         els.quickButtons = document.querySelectorAll('.seg-btn[data-quick-val]');
         els.quickButtons.forEach((btn) => {
           btn.addEventListener('click', () => {
@@ -966,6 +1029,10 @@
       ];
       let statusTimer = null;
       let updateReleaseUrl = null;
+      let updateChannel = 'stable';
+      let appVersionStr = '';
+      let buildSha = '';
+      let buildDate = '';
 
       // --- Startup ---
       applyScheme();
@@ -1180,6 +1247,24 @@
             <div class="update-actions">
               <button type="button" id="downloadUpdateBtn" class="btn primary" hidden>Download</button>
               <button type="button" id="checkUpdatesBtn" class="btn">Check for updates</button>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-left">
+              <div class="row-icon icon-purple" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M7 5h10v2H7V5zm0 6h10v2H7v-2zm0 6h10v2H7v-2zM4 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm0 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm0 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" />
+                </svg>
+              </div>
+              <div class="row-text">
+                <div class="setting-title">Update channel</div>
+                <div class="setting-desc">Stable checks official releases only; Pre-release also checks alpha, beta, and release-candidate builds.</div>
+              </div>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Update channel">
+              <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-channel-val="stable">Stable</button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-channel-val="prerelease">Pre-release</button>
             </div>
           </div>
 

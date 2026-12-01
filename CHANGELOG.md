@@ -28,6 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   markup-proof fallback, if the page stays in `loading` with no main UI for 15
   continuous seconds, it reports `signed-out` instead, resetting the timer
   whenever the state leaves `loading` and returning to `connected` once paired.
+### Added
+- **Build identity shown in Settings and diagnostics:** `src-tauri/build.rs`
+  now embeds the git short SHA (`GIT_SHA`) and UTC build date (`BUILD_DATE`)
+  at compile time (emitting `unknown` when git is unavailable). Settings →
+  **Updates** displays `Version <version> · build <sha> (<date>)` so snapshot
+  and local builds of the same version self-identify, and exported
+  `diagnostics.json` files include `build_sha` and `build_date` next to
+  `app_version`.
+- **Update channel selector (Stable / Pre-release) and semver-aware update
+  checks:** Settings → **Updates** adds an **Update channel** selector
+  (**Stable** by default, or **Pre-release**), persisted in `settings.json` as
+  `update_channel: "stable" | "prerelease"`. **Stable** checks GitHub
+  `releases/latest` (excluding pre-releases); **Pre-release** walks
+  `GET /releases?per_page=10` and picks the highest version including
+  `-alpha` / `-beta` / `-rc` suffixes using SemVer 2.0.0 precedence (numeric
+  triple first, pre-releases sorting before their final release, numeric
+  pre-release identifiers compared numerically). When the newest available
+  build is a pre-release, Settings shows a **Pre-release** tag alongside
+  `Update available: vX.Y.Z` and the **Download** link to its release page.
 
 ## [2.0.0] - 2026-11-30
 
