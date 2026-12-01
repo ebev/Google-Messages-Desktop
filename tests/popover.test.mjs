@@ -308,7 +308,7 @@ function futureLocalTimestamp(hours, minutes) {
 }
 
 test('footer shows "Pause notifications" when idle and sends 1h / tomorrow pause actions', async (t) => {
-    const p = await loadPopover();
+    const p = await loadPopover({ os: 'macos' });
     t.after(p.close);
     const pauseBtn = p.document.getElementById('pauseBtn');
     const choices = p.document.getElementById('pauseChoices');
@@ -340,7 +340,7 @@ test('footer shows "Pause notifications" when idle and sends 1h / tomorrow pause
 
 test('footer shows "Notifications paused · until HH:MM" when paused and clicking resumes', async (t) => {
     const until = futureLocalTimestamp(8, 30);
-    const p = await loadPopover({ notificationsPausedUntil: until });
+    const p = await loadPopover({ os: 'macos', notificationsPausedUntil: until });
     t.after(p.close);
     const pauseBtn = p.document.getElementById('pauseBtn');
     const choices = p.document.getElementById('pauseChoices');
@@ -358,7 +358,7 @@ test('footer shows "Notifications paused · until HH:MM" when paused and clickin
 
 test('an expired notificationsPausedUntil timestamp renders as idle', async (t) => {
     const past = Math.floor(Date.now() / 1000) - 60;
-    const p = await loadPopover({ notificationsPausedUntil: past });
+    const p = await loadPopover({ os: 'macos', notificationsPausedUntil: past });
     t.after(p.close);
     assert.equal(
         p.document.getElementById('pauseBtn').querySelector('.label').textContent,
@@ -367,7 +367,7 @@ test('an expired notificationsPausedUntil timestamp renders as idle', async (t) 
 });
 
 test('__gmPopoverPausedUntil updates the footer pause state live', async (t) => {
-    const p = await loadPopover();
+    const p = await loadPopover({ os: 'macos' });
     t.after(p.close);
     const label = () => p.document.getElementById('pauseBtn').querySelector('.label').textContent;
     assert.equal(label(), 'Pause notifications');
@@ -377,6 +377,156 @@ test('__gmPopoverPausedUntil updates the footer pause state live', async (t) => 
 
     p.window.__gmPopoverPausedUntil(null);
     assert.equal(label(), 'Pause notifications');
+});
+
+test('Windows flyout puts Silence inside the footer action row with a visible label and no detached header control', async (t) => {
+    const p = await loadPopover({ os: 'windows' });
+    t.after(p.close);
+    const footer = p.document.querySelector('footer');
+    const actions = footer.querySelector('.footer-actions');
+    const pauseBtn = p.document.getElementById('pauseBtn');
+    const pauseLabel = pauseBtn.querySelector('.label');
+    const choices = p.document.getElementById('pauseChoices');
+
+    assert.equal(p.document.getElementById('pauseControl'), null, 'no detached pause container above a divider');
+    assert.equal(pauseBtn.parentElement, actions, 'pause control lives inside the footer action row');
+    assert.deepEqual(
+        [...actions.children].map((el) => el.id),
+        ['openApp', 'pauseBtn', 'markAllBtn', 'settingsBtn', 'quitBtn'],
+        'Windows footer row order is [open][silence][mark-all][settings][quit]',
+    );
+    assert.ok(pauseBtn.querySelector('svg'), 'Silence control includes the bell icon');
+    assert.equal(pauseLabel.textContent, 'Silence');
+    assert.notEqual(
+        p.window.getComputedStyle(pauseLabel).display,
+        'none',
+        'Silence label is visible on Windows (not hidden by .win .menu-item .label)',
+    );
+    assert.ok(choices.hidden);
+
+    pauseBtn.click();
+    assert.ok(!choices.hidden, 'clicking Silence reveals duration choices');
+    assert.deepEqual(
+        [...choices.querySelectorAll('button')].map((b) => b.textContent),
+        ['1 hour', 'Until tomorrow'],
+    );
+    p.document.getElementById('pause1h').click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'pause_notifications',
+        text: '1h',
+    });
+    assert.ok(choices.hidden);
+
+    pauseBtn.click();
+    p.document.getElementById('pauseTomorrow').click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'pause_notifications',
+        text: 'tomorrow',
+    });
+    assert.ok(choices.hidden);
+});
+
+test('Windows flyout shows "Silenced · until HH:MM" in the footer row when paused and clicking resumes', async (t) => {
+    const until = futureLocalTimestamp(8, 30);
+    const p = await loadPopover({ os: 'windows', notificationsPausedUntil: until });
+    t.after(p.close);
+    const actions = p.document.querySelector('footer .footer-actions');
+    const pauseBtn = p.document.getElementById('pauseBtn');
+    const pauseLabel = pauseBtn.querySelector('.label');
+    const choices = p.document.getElementById('pauseChoices');
+
+    assert.equal(pauseBtn.parentElement, actions);
+    assert.ok(pauseBtn.classList.contains('paused'));
+    assert.equal(pauseLabel.textContent, 'Silenced · until 08:30');
+    assert.notEqual(p.window.getComputedStyle(pauseLabel).display, 'none');
+    assert.ok(choices.hidden);
+
+    pauseBtn.click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: '',
+        action: 'unpause',
+        text: '',
+    });
+    assert.ok(choices.hidden);
+
+    p.window.__gmPopoverPausedUntil(futureLocalTimestamp(14, 5));
+    assert.equal(pauseLabel.textContent, 'Silenced · until 14:05');
+
+    p.window.__gmPopoverPausedUntil(Math.floor(Date.now() / 1000) - 60);
+    assert.equal(pauseLabel.textContent, 'Silence');
+    assert.ok(!pauseBtn.classList.contains('paused'));
+});
+
+test('macOS menu-bar panel keeps pause as a footer menu item above the other actions', async (t) => {
+    const p = await loadPopover({ os: 'macos' });
+    t.after(p.close);
+    const footer = p.document.querySelector('footer');
+    const pauseControl = p.document.getElementById('pauseControl');
+    const pauseBtn = p.document.getElementById('pauseBtn');
+    const choices = p.document.getElementById('pauseChoices');
+    const actions = footer.querySelector('.footer-actions');
+
+    assert.equal(p.document.getElementById('statusBar').parentElement.tagName, 'HEADER');
+    assert.ok(pauseControl && pauseControl.parentElement === footer, 'pauseControl wraps the macOS pause menu item');
+    assert.equal(footer.firstElementChild, pauseControl);
+    assert.equal(pauseBtn.parentElement, pauseControl);
+    assert.equal(choices.parentElement, pauseControl);
+    assert.deepEqual(
+        [...actions.children].map((el) => el.id),
+        ['openApp', 'markAllBtn', 'settingsBtn', 'quitBtn'],
+    );
+    assert.equal(pauseBtn.querySelector('.label').textContent, 'Pause notifications');
+    assert.equal(p.document.getElementById('openApp').querySelector('.label').textContent, 'Open window');
+});
+
+test('Open window control exists in the footer row in both LOOKs and sends "show"', async (t) => {
+    for (const os of ['windows', 'macos']) {
+        const p = await loadPopover({ os, conversations: [], connection: 'loading' });
+        t.after(p.close);
+        const openBtn = p.document.getElementById('openApp');
+        assert.equal(openBtn.parentElement, p.document.querySelector('footer .footer-actions'), os);
+        assert.ok(!openBtn.hidden && !openBtn.disabled, `${os}: always available`);
+        assert.ok(openBtn.querySelector('svg'), `${os}: has icon`);
+        assert.equal(openBtn.getAttribute('aria-label'), 'Open window', os);
+        assert.equal(openBtn.title, 'Open window', os);
+        assert.equal(openBtn.querySelector('.label').textContent, 'Open window', os);
+
+        openBtn.click();
+        assert.deepEqual(
+            p.sent('popover_action').at(-1),
+            { title: '', action: 'show', text: '' },
+            `${os}: sends show`,
+        );
+    }
+});
+
+test('signed-out state shows an inline "Open window" button in the status area in both LOOKs and sends "show"', async (t) => {
+    for (const os of ['windows', 'macos']) {
+        const p = await loadPopover({ os, conversations: [], connection: 'connected' });
+        t.after(p.close);
+        const statusBar = p.document.getElementById('statusBar');
+        const inlineOpen = p.document.getElementById('openWindowStatus');
+        assert.ok(inlineOpen, `${os}: inline Open window button exists`);
+        assert.equal(inlineOpen.parentElement, statusBar, `${os}: sits inside statusBar`);
+        assert.equal(inlineOpen.textContent, 'Open window', os);
+        assert.ok(inlineOpen.hidden, `${os}: hidden while connected`);
+
+        p.window.__gmPopoverConnection('signed-out');
+        assert.equal(statusText(p), 'Not signed in', os);
+        assert.ok(!inlineOpen.hidden, `${os}: visible beside "Not signed in"`);
+
+        inlineOpen.click();
+        assert.deepEqual(
+            p.sent('popover_action').at(-1),
+            { title: '', action: 'show', text: '' },
+            `${os}: inline Open window sends show`,
+        );
+
+        p.window.__gmPopoverConnection('connected');
+        assert.ok(inlineOpen.hidden, `${os}: hides again once connected`);
+    }
 });
 
 

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Windows tray flyout footer layout and Open window control:** moved the
+  notification-silence control directly into the Windows flyout's footer action
+  row (`[status] … [open][silence][mark-all][settings][quit]`) with a visible
+  bell icon + **Silence** label (and **Silenced · until HH:MM** when paused,
+  clicking to resume; expanding **1 hour** / **Until tomorrow** choices below
+  the row) so nothing floats detached above a divider. Added an explicit **Open
+  window** control in the footer action row (accessible label `"Open window"`,
+  reusing `popover_action` `"show"`) and an inline **Open window** button beside
+  the **Not signed in** status text so users can always reach the main window,
+  especially when unpaired. The macOS menu-bar panel keeps status in the title
+  and the pause entry as a stacked footer menu item.
+
 ### Fixed
 - **Single-row "✓ Mark read" in the tray popover now identifies conversations by
   link path and logs every outcome.** `RecentConversation` now carries each

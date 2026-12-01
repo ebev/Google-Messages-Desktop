@@ -1,5 +1,35 @@
 # TODO
 
+## Unreleased — Windows flyout footer layout & Open window control
+
+- [x] **Layout decision (Windows flyout vs macOS menu-bar panel):** on Windows
+  (`LOOK === 'win'`), the footer now places the silence control (`#pauseBtn`)
+  directly inside `.footer-actions` in the order
+  `[status] … [open][silence][mark-all][settings][quit]` with no detached
+  `.pause-control` container above a divider, and fixes the CSS cascade
+  specificity bug where `.win .menu-item .label { display: none; }` hid the
+  pause label (`.win .menu-item.pause-btn .label { display: inline; }` now
+  follows and overrides it). Idle displays bell + **Silence**, paused displays
+  **Silenced · until HH:MM** (click resumes), and the **1 hour** / **Until
+  tomorrow** choice row expands cleanly below the footer row. On macOS
+  (`LOOK === 'mac'`), `init()` still moves `#statusBar` into `<header>` and
+  wraps `#pauseBtn` + `#pauseChoices` in `#pauseControl` above `.footer-actions`
+  so the menu-bar panel stays stacked menu items with unchanged wording
+  (**Pause notifications** / **Notifications paused · until HH:MM**).
+- [x] **Open window control (`popover_action` `"show"`):** `#openApp` sits in
+  `.footer-actions` with icon + `"Open window"` title/aria-label/label at all
+  times, and `#openWindowStatus` appears inline inside `#statusBar` beside
+  `"Not signed in"` whenever `connection === 'signed-out'` (both LOOKs), reusing
+  the existing `"show"` action with no new Rust command.
+- [ ] **Device checks:**
+  - Windows: footer row reads `[status] … [open][silence][mark-all][settings][quit]`
+    with nothing floating above the divider; paused shows `"Silenced · until HH:MM"`
+    and click resumes; **Open window** opens the app from the footer and from the
+    not-signed-in state.
+  - macOS: menu-bar panel keeps status in the header, pause as a stacked footer
+    menu item, and **Open window** opens the app from both the menu and the
+    not-signed-in status area.
+
 ## Unreleased — Single-row "Mark read" href identity & unpaired-page detection
 
 - [x] **Conversation identity by link path (`href`) for single-row `mark_read`:**
