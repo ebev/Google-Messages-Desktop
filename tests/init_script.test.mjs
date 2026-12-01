@@ -36,8 +36,10 @@ const PAGE = `<!DOCTYPE html><html><head><title>Messages</title></head><body>
 //   notifications  value substituted for the "show notifications" setting
 //   webNotification  a window.Notification class present before the script runs
 //   nativeEnter    the app can press a real Return key (as on macOS)
+//   html           custom HTML document instead of the default paired page
+//   loadingSignedOutMs  custom fallback threshold (ms) for unpaired loading
 function loadPage(options = {}) {
-    const dom = new JSDOM(PAGE, {
+    const dom = new JSDOM(options.html || PAGE, {
         url: 'https://messages.google.com/web/conversations',
         runScripts: 'outside-only',
         pretendToBeVisual: true,
@@ -64,6 +66,9 @@ function loadPage(options = {}) {
     if (options.webNotification) window.Notification = options.webNotification;
     // jsdom has no service workers; the script only needs the prototype to patch.
     window.ServiceWorkerRegistration = function ServiceWorkerRegistration() {};
+    if (options.loadingSignedOutMs !== undefined) {
+        window.__GM_LOADING_SIGNED_OUT_MS = options.loadingSignedOutMs;
+    }
     if (options.title) window.document.title = options.title;
     for (const id of options.unread || []) setUnread(window, id, true);
 
@@ -783,9 +788,9 @@ test('the popover gets the recent conversations in sidebar order, including the 
     page.sync();
     assert.deepEqual(last(page, 'set_recent_conversations'), {
         conversations: [
-            { title: 'Alice', snippet: 'hello', photo: '', time: '', unread: false, canReply: true },
-            { title: 'Bob', snippet: 'yo', photo: '', time: '', unread: true, canReply: true },
-            { title: 'Carol', snippet: 'You: ok', photo: '', time: '', unread: false, canReply: true },
+            { title: 'Alice', snippet: 'hello', photo: '', time: '', unread: false, canReply: true, href: '' },
+            { title: 'Bob', snippet: 'yo', photo: '', time: '', unread: true, canReply: true, href: '' },
+            { title: 'Carol', snippet: 'You: ok', photo: '', time: '', unread: false, canReply: true, href: '' },
         ],
     });
 });
@@ -1232,7 +1237,7 @@ test('the popover marks one conversation read through the row menu, leaving the 
     assert.equal(selectedId(page), 'alice', 'the open conversation did not change');
     assert.equal(page.document.getElementById('carol') !== null, true, 'no row was deleted');
     assert.equal(page.document.querySelector('[role="menu"]'), null, 'the menu is closed');
-    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read' });
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read', resolved: 'title' });
     assert.deepEqual(last(page, 'close_native_notification'), { id: 'gm-conv-Bob' }, 'its notification is dismissed');
 });
 
@@ -1252,7 +1257,7 @@ test('when the row menu has no "Mark as read", the conversation is opened and th
     assert.deepEqual(opened.opens, ['bob', 'alice'], 'Bob was opened, then Alice again');
     assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
     assert.equal(selectedId(page), 'alice');
-    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read' });
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read', resolved: 'title' });
 });
 
 test('a conversation that is already read is left alone', async (t) => {
@@ -1265,7 +1270,7 @@ test('a conversation that is already read is left alone', async (t) => {
     assert.equal(ok, true);
     assert.deepEqual(menus.opened, []);
     assert.deepEqual(opened.opens, []);
-    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'mark_read', ok: true, detail: 'Already read' });
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'mark_read', ok: true, detail: 'Already read', resolved: 'title' });
 });
 
 test('mark read refuses a title shared by two conversations, and an unknown one', async (t) => {
@@ -1279,8 +1284,10 @@ test('mark read refuses a title shared by two conversations, and an unknown one'
     assert.deepEqual(menus.opened, []);
     assert.equal(selectedId(page), null);
     assert.match(last(page, 'popover_action_done').detail, /More than one conversation/);
+    assert.equal(last(page, 'popover_action_done').resolved, 'refused');
     assert.equal(await page.window.__gmPopoverAction('Nobody', 'mark_read', ''), false);
     assert.equal(last(page, 'popover_action_done').detail, 'Conversation not found');
+    assert.equal(last(page, 'popover_action_done').resolved, 'refused');
 });
 
 test('mark all read marks only the unread rows, through their menus, and says how many', async (t) => {
@@ -1406,4 +1413,237 @@ test('a second mark all read while one is running is refused', async (t) => {
     assert.equal(second, false);
     assert.equal(last(page, 'popover_action_done').detail, 'Already marking all read');
     assert.equal(await first, true);
+});
+
+// --- Mark read identity by href & observability ---
+
+test('the popover recent conversations include each row\'s conversation link path', (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    addConversationLinks(page);
+    page.sync();
+    assert.deepEqual(
+        last(page, 'set_recent_conversations').conversations.map((c) => ({ title: c.title, href: c.href })),
+        [
+            { title: 'Alice', href: '/web/conversations/alice' },
+            { title: 'Bob', href: '/web/conversations/bob' },
+            { title: 'Carol', href: '/web/conversations/carol' },
+        ]
+    );
+});
+
+test('mark read resolves by href first when two conversations share a title', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'carol'] });
+    t.after(page.close);
+    page.document.querySelector('#carol [data-e2e-conversation-name]').textContent = 'Alice';
+    page.document.querySelector('#carol mws-conversation-snippet').textContent = 'hi';
+    addConversationLinks(page);
+    const menus = addRowMenus(page);
+
+    const ok = await page.window.__gmPopoverAction('Alice', 'mark_read', '', '/web/conversations/carol');
+    assert.equal(ok, true);
+    assert.deepEqual(menus.opened, ['carol'], 'only the href-matched row is touched');
+    assert.equal(page.document.getElementById('carol').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(page.document.getElementById('alice').getAttribute('data-e2e-is-unread'), 'true', 'same-name sibling stays unread');
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: 'Alice',
+        action: 'mark_read',
+        ok: true,
+        detail: 'Marked as read',
+        href: '/web/conversations/carol',
+        resolved: 'href',
+    });
+});
+
+test('mark read resolves by href even when the row title drifted or the passed title is empty', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    addConversationLinks(page);
+    const menus = addRowMenus(page);
+    page.document.querySelector('#bob [data-e2e-conversation-name]').textContent = 'Bob (Mobile)';
+
+    const okDrifted = await page.window.__gmPopoverAction('Bob', 'mark_read', '', '/web/conversations/bob');
+    assert.equal(okDrifted, true);
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: 'Bob',
+        action: 'mark_read',
+        ok: true,
+        detail: 'Marked as read',
+        href: '/web/conversations/bob',
+        resolved: 'href',
+    });
+
+    const okEmpty = await page.window.__gmPopoverAction('', 'mark_read', '', '/web/conversations/alice');
+    assert.equal(okEmpty, true);
+    assert.equal(page.document.getElementById('alice').getAttribute('data-e2e-is-unread'), 'false');
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: '',
+        action: 'mark_read',
+        ok: true,
+        detail: 'Marked as read',
+        href: '/web/conversations/alice',
+        resolved: 'href',
+    });
+    assert.deepEqual(menus.opened, ['bob', 'alice']);
+});
+
+test('mark read falls back to title equality when href is missing or stale, and reports resolved', async (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    addConversationLinks(page);
+    addRowMenus(page);
+
+    const okFallback = await page.window.__gmPopoverAction('Bob', 'mark_read', '', '/web/conversations/stale-id');
+    assert.equal(okFallback, true);
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: 'Bob',
+        action: 'mark_read',
+        ok: true,
+        detail: 'Marked as read',
+        href: '/web/conversations/stale-id',
+        resolved: 'title',
+    });
+
+    const okMissing = await page.window.__gmPopoverAction('Nobody', 'mark_read', '', '/web/conversations/stale-id');
+    assert.equal(okMissing, false);
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: 'Nobody',
+        action: 'mark_read',
+        ok: false,
+        detail: 'Conversation not found',
+        href: '/web/conversations/stale-id',
+        resolved: 'refused',
+    });
+});
+
+test('mark read works on a phone-number conversation row via href', async (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    page.document.querySelector('#bob [data-e2e-conversation-name]').textContent = '+1 (555) 234-5678';
+    addConversationLinks(page);
+    addRowMenus(page);
+
+    const ok = await page.window.__gmPopoverAction('+1 (555) 234-5678', 'mark_read', '', '/web/conversations/bob');
+    assert.equal(ok, true);
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(last(page, 'popover_action_done').resolved, 'href');
+});
+
+// --- Unpaired page detection (shadow-aware pairing + 15 s fallback) ---
+
+const UNPAIRED_SHELL = '<!DOCTYPE html><html><head><title>Messages</title></head><body><main id="shell"></main></body></html>';
+
+test('a QR element in light DOM or inside an open shadow root reports signed-out immediately', (t) => {
+    const light = loadPage({ html: UNPAIRED_SHELL });
+    t.after(light.close);
+    assert.deepEqual(last(light, 'set_connection_state'), { state: 'loading' });
+    light.document.getElementById('shell').innerHTML = '<mw-qr-code></mw-qr-code>';
+    light.sync();
+    assert.deepEqual(last(light, 'set_connection_state'), { state: 'signed-out' });
+
+    const shadow = loadPage({ html: UNPAIRED_SHELL });
+    t.after(shadow.close);
+    assert.deepEqual(last(shadow, 'set_connection_state'), { state: 'loading' });
+    const host = shadow.document.createElement('mws-pairing-shell');
+    shadow.document.getElementById('shell').appendChild(host);
+    host.attachShadow({ mode: 'open' }).innerHTML = '<div class="qr"><mw-qr-code></mw-qr-code></div>';
+    shadow.sync();
+    assert.deepEqual(last(shadow, 'set_connection_state'), { state: 'signed-out' });
+});
+
+const PAIRING_VARIANTS = [
+    ['Pair with QR code button', '<button>Pair with QR code</button>'],
+    ['Scan the QR code copy', '<p>Open Messages on your phone to scan the QR code</p>'],
+    ['Pair your phone heading', '<h2>Pair your phone</h2>'],
+    ['Pair a device button', '<a href="#">Pair a device</a>'],
+    ['Device pairing heading', '<div role="heading">Device pairing</div>'],
+    ['Link your phone copy', '<p>Link your phone to start texting</p>'],
+    ['QR code aria-label on canvas', '<canvas role="img" aria-label="QR code"></canvas>'],
+];
+
+for (const [name, markup] of PAIRING_VARIANTS) {
+    test(`pairing affordance (${name}) inside an open shadow root reports signed-out immediately`, (t) => {
+        const page = loadPage({ html: UNPAIRED_SHELL });
+        t.after(page.close);
+        assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
+        const host = page.document.createElement('mws-auth-view');
+        page.document.getElementById('shell').appendChild(host);
+        host.attachShadow({ mode: 'open' }).innerHTML = markup;
+        page.sync();
+        assert.deepEqual(last(page, 'set_connection_state'), { state: 'signed-out' });
+    });
+}
+
+test('loading with no main UI stays loading under 15 s, becomes signed-out at 15 s+, and recovers when paired', (t) => {
+    const page = loadPage({ html: UNPAIRED_SHELL });
+    t.after(page.close);
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
+
+    page.advanceClock(14000);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' }, 'stays loading under 15 s');
+
+    page.advanceClock(1500);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'signed-out' }, 'becomes signed-out at 15 s');
+
+    page.advanceClock(5000);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'signed-out' }, 'does not oscillate back to loading');
+
+    // User pairs and the main UI appears.
+    page.document.getElementById('shell').innerHTML =
+        '<mws-conversations-list><mws-conversation-list-item id="a"><span data-e2e-conversation-name>Alice</span></mws-conversation-list-item></mws-conversations-list>';
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'connected' });
+});
+
+test('the 15 s loading fallback timer resets whenever the state leaves loading', (t) => {
+    const page = loadPage({ html: UNPAIRED_SHELL });
+    t.after(page.close);
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
+
+    page.advanceClock(10000);
+    Object.defineProperty(page.window.navigator, 'onLine', { value: false, configurable: true });
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'offline' });
+
+    Object.defineProperty(page.window.navigator, 'onLine', { value: true, configurable: true });
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
+
+    page.advanceClock(10000);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' }, 'timer reset when leaving loading');
+
+    page.advanceClock(5000);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'signed-out' }, 'fires after continuous 15 s');
+});
+
+test('the loading fallback fires automatically after the injectable threshold without a manual sync', async (t) => {
+    const page = loadPage({ html: UNPAIRED_SHELL, loadingSignedOutMs: 40 });
+    t.after(page.close);
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
+    await waitFor(() => last(page, 'set_connection_state')?.state === 'signed-out');
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'signed-out' });
+});
+
+test('connected pages are unaffected by the 15 s loading fallback', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'connected' });
+    page.advanceClock(30000);
+    page.sync();
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'connected' });
+});
+
+test('pairing wording inside script or style tags does not trigger signed-out early', (t) => {
+    const html = '<!DOCTYPE html><html><head><title>Messages</title><style>/* qr code */</style></head>' +
+        '<body><script>const s = "Pair with QR code";</script><main id="shell"></main></body></html>';
+    const page = loadPage({ html });
+    t.after(page.close);
+    assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
 });

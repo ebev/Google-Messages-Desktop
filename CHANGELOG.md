@@ -5,6 +5,30 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Single-row "✓ Mark read" in the tray popover now identifies conversations by
+  link path and logs every outcome.** `RecentConversation` now carries each
+  sidebar row's `/web/conversations/<id>` path (`href`), which the popover sends
+  with `mark_read` via an optional `href` argument on `popover_action` (echoed
+  back on `popover_action_done`). `markConversationReadQuietly` resolves the row
+  by unique `href` first and falls back to exact title equality only when no
+  link matches, so duplicate display names, phone-number rows, and titles that
+  drift or get truncated still mark the right row; the popover also offers
+  **✓ Mark read** on duplicate-name rows that carry a link and matches pending
+  completions by `href` even when the title is empty or changed. Every
+  `mark_read` outcome (`ok`, `resolved=href|title|refused`, and sanitized detail
+  with conversation titles and links excluded) is now written to the diagnostics
+  ring (`diagnostics.json`), just like `mark_all_read`.
+- **An unpaired Messages page no longer sits at "Connecting…" forever.**
+  `readConnectionState` now walks both the light DOM and open shadow roots for
+  QR elements and phone-pairing affordances (reusing the shadow-aware scan from
+  the takeover detector) so unpaired pages report `signed-out` immediately. As a
+  markup-proof fallback, if the page stays in `loading` with no main UI for 15
+  continuous seconds, it reports `signed-out` instead, resetting the timer
+  whenever the state leaves `loading` and returning to `connected` once paired.
+
 ## [2.0.0] - 2026-11-30
 
 ### Added

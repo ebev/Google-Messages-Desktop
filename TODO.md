@@ -1,5 +1,45 @@
 # TODO
 
+## Unreleased — Single-row "Mark read" href identity & unpaired-page detection
+
+- [x] **Conversation identity by link path (`href`) for single-row `mark_read`:**
+  `RecentConversation` carries `href` (the `/web/conversations/<id>` pathname
+  from `conversationRowLink`, validated in Rust by `checked_conversation_href`
+  to `/web/conversations/…` ≤ 200 chars with no whitespace or control
+  characters). `popover_action` and `popover_action_done` accept an optional
+  `href: Option<String>` (forwarded to `window.__gmPopoverAction` /
+  `window.__gmPopoverActionDone` only when valid, keeping existing 3/4-arg
+  callers compatible). `markConversationReadQuietly` resolves by unique `href`
+  first (`resolved: 'href'`), falling back to exact title equality
+  (`resolved: 'title'`) and returning the same explicit refusal details
+  (`resolved: 'refused'`) if still missing or ambiguous. The popover offers
+  **✓ Mark read** on unread rows whenever `canReply || href` (so duplicate-name
+  rows with distinct links work) and matches in-flight completions on `href`
+  even when the title is empty or drifted.
+- [x] **Diagnostics observability for `mark_read`:** `popover_action_done`
+  writes every `mark_read` outcome to the diagnostics ring via
+  `popover_action_done_diagnostic_line` as
+  `mark_read: ok=<bool> resolved=<href|title|refused|unknown> <detail>`,
+  scrubbing the duplicate-name detail so conversation titles and links are
+  never written to `diagnostics.json`.
+- [x] **Unpaired-page detection & 15 s markup-proof fallback:**
+  `detectPairingScreen` reuses `deepElements()` (light DOM + open shadow roots,
+  skipping `<script>`/`<style>`/metadata tags) when `!hasMainUi()` to match
+  `mw-qr-code, mws-qr-code, [data-e2e-qr-code]` and short visible labels/text
+  in `PAIRING_WORDING`. If a page with no main UI still falls through to
+  `loading` for `LOADING_SIGNED_OUT_FALLBACK_MS` (15 s; injectable via
+  `window.__GM_LOADING_SIGNED_OUT_MS` for tests), `readConnectionState` reports
+  `signed-out` (also scheduled via a timer so a static page transitions without
+  waiting for the 30 s heartbeat) and stays `signed-out` without oscillating;
+  leaving `loading` (offline, takeover, phone error, main UI, or explicit pairing
+  markup) resets the timer.
+- [ ] **Device checks:**
+  - Single-row **✓ Mark read** on a named contact, on a phone-number row, and
+    with two same-name conversations listed (marks the right one; `diagnostics.json`
+    logs `mark_read: ok=true resolved=href …`).
+  - Unpaired launch shows the signed-out state ("Not signed in") instead of
+    "Connecting…", and pairing again returns to "Connected".
+
 ## v2.0 — Mark read / Mark all read from the tray popover
 
 - [x] **Research (what Messages for web offers):** there is no read API. Each

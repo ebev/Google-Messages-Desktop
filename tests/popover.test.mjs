@@ -479,3 +479,53 @@ test('the old "Mark as read" outcome still shows without a detail', async (t) =>
     p.window.__gmPopoverActionDone('Alice', 'read', true);
     assert.equal(statusText(p), 'Marked as read');
 });
+
+test('"Mark read" sends href when available and is offered on duplicate-name rows that have distinct hrefs', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Sam', snippet: 'first', time: '2 min', unread: true, canReply: false, href: '/web/conversations/1' },
+            { title: 'Sam', snippet: 'second', time: '5 min', unread: true, canReply: false, href: '/web/conversations/2' },
+        ],
+    });
+    t.after(p.close);
+    const cards = p.cards();
+    assert.ok(markReadButton(cards[0]), 'first duplicate-name row gets Mark read when href is present');
+    assert.ok(markReadButton(cards[1]), 'second duplicate-name row gets Mark read when href is present');
+
+    markReadButton(cards[1]).click();
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: 'Sam',
+        action: 'mark_read',
+        text: '',
+        href: '/web/conversations/2',
+    });
+
+    p.window.__gmPopoverActionDone('Sam', 'mark_read', true, 'Marked as read', '/web/conversations/2');
+    assert.equal(statusText(p), 'Marked as read');
+    assert.equal(p.document.getElementById('status').className, 'ok');
+});
+
+test('pending mark_read completion matches on href despite empty or drifted title, and ignores another href', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Alice', snippet: 'hi', time: '1 min', unread: true, canReply: true, href: '/web/conversations/alice' },
+            { title: 'Bob (old)', snippet: 'yo', time: '2 min', unread: true, canReply: true, href: '/web/conversations/bob' },
+        ],
+    });
+    t.after(p.close);
+
+    markReadButton(p.cards()[0]).click();
+    // Completion carrying a different href must be ignored even if the title matches.
+    p.window.__gmPopoverActionDone('Alice', 'mark_read', true, 'Wrong row', '/web/conversations/other');
+    assert.equal(statusText(p), 'Marking Alice as read…');
+    // Completion with empty title and matching href resolves the pending action.
+    p.window.__gmPopoverActionDone('', 'mark_read', true, 'Marked as read', '/web/conversations/alice');
+    assert.equal(statusText(p), 'Marked as read');
+    assert.equal(p.document.getElementById('status').className, 'ok');
+
+    markReadButton(p.cards()[1]).click();
+    // Completion with a drifted title and matching href resolves the pending action.
+    p.window.__gmPopoverActionDone('Bob (renamed)', 'mark_read', true, 'Marked as read', '/web/conversations/bob');
+    assert.equal(statusText(p), 'Marked as read');
+    assert.equal(p.document.getElementById('status').className, 'ok');
+});

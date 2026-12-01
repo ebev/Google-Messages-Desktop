@@ -935,6 +935,22 @@
         return row.querySelector('a[href*="/web/conversations/"]');
     }
 
+    function normalizeConversationHref(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        const trimmed = raw.trim();
+        if (!trimmed) return '';
+        const u = parseUrl(trimmed);
+        if (u && u.host === MESSAGES_HOST && u.pathname.indexOf('/web/conversations/') === 0) {
+            return u.pathname;
+        }
+        return trimmed.indexOf('/web/conversations/') === 0 ? trimmed : '';
+    }
+
+    function getConversationHref(row) {
+        const link = conversationRowLink(row);
+        return link ? normalizeConversationHref(link.getAttribute('href')) : '';
+    }
+
     // True once the page is showing this row's conversation: the URL matches
     // the row's link, or the row is marked selected.
     function isConversationOpen(row) {
@@ -1153,15 +1169,22 @@
         return null;
     }
 
-    // The row whose link has this address.
-    function findConversationRowByHref(href) {
-        if (!href) return null;
+    // Every sidebar row whose conversation link matches this path.
+    function findConversationRowsByHref(href) {
+        const target = normalizeConversationHref(href);
+        const rows = [];
+        if (!target) return rows;
         const items = document.querySelectorAll('mws-conversation-list-item');
         for (let i = 0; i < items.length; i++) {
-            const link = conversationRowLink(items[i]);
-            if (link && link.getAttribute('href') === href) return items[i];
+            if (getConversationHref(items[i]) === target) rows.push(items[i]);
         }
-        return null;
+        return rows;
+    }
+
+    // The unique sidebar row whose link has this address.
+    function findConversationRowByHref(href) {
+        const rows = findConversationRowsByHref(href);
+        return rows.length === 1 ? rows[0] : null;
     }
 
     // Where the page is before marking: the open conversation's row, with
@@ -1333,27 +1356,74 @@
         closeMessageNotifications(function (entry) { return entry.title === title; }, true);
     }
 
-    // Marks the one conversation with this title read, for the popover.
-    // Resolves to { ok, detail }, the detail being what the popover shows.
-    function markConversationReadQuietly(title) {
-        const rows = findConversationRows(title);
-        if (!rows.length) return Promise.resolve({ ok: false, detail: 'Conversation not found' });
-        if (rows.length > 1) {
-            return Promise.resolve({ ok: false, detail: 'More than one conversation is named "' + title + '"' });
+    // Resolves a sidebar row for mark_read: unique href match first, falling
+    // back to exact title equality. Returns { row, resolved } or { row: null,
+    // resolved: 'refused', detail }.
+    function resolveConversationRowForMarkRead(title, href) {
+        if (href) {
+            const byHref = findConversationRowsByHref(href);
+            if (byHref.length === 1) return { row: byHref[0], resolved: 'href' };
+            if (byHref.length > 1) {
+                return {
+                    row: null,
+                    resolved: 'refused',
+                    detail: 'More than one conversation is named "' + (title || href) + '"'
+                };
+            }
         }
-        const row = rows[0];
-        if (!isConversationItemUnread(row)) return Promise.resolve({ ok: true, detail: 'Already read' });
+        const rows = findConversationRows(title);
+        if (!rows.length) {
+            return { row: null, resolved: 'refused', detail: 'Conversation not found' };
+        }
+        if (rows.length > 1) {
+            return {
+                row: null,
+                resolved: 'refused',
+                detail: 'More than one conversation is named "' + title + '"'
+            };
+        }
+        return { row: rows[0], resolved: 'title' };
+    }
+
+    // Marks one conversation read, for the popover. Resolves by href first
+    // (unique), falling back to exact title equality. Resolves to { ok, detail,
+    // resolved }, where detail is what the popover shows and resolved is
+    // 'href' | 'title' | 'refused' for diagnostics.
+    function markConversationReadQuietly(title, href) {
+        const target = resolveConversationRowForMarkRead(title, href);
+        if (!target.row) {
+            return Promise.resolve({ ok: false, detail: target.detail, resolved: target.resolved });
+        }
+        const row = target.row;
+        const resolved = target.resolved;
+        if (!isConversationItemUnread(row)) {
+            return Promise.resolve({ ok: true, detail: 'Already read', resolved: resolved });
+        }
         checkSessionState();
         const blocker = markReadBlocker();
-        if (blocker) return Promise.resolve({ ok: false, detail: MARK_READ_BLOCKED_TEXT[blocker] });
+        if (blocker) {
+            return Promise.resolve({ ok: false, detail: MARK_READ_BLOCKED_TEXT[blocker], resolved: resolved });
+        }
         const before = snapshotOpenConversation();
         return markRowRead(row).then(function (result) {
             return restoreOpenConversation(before, result.opened).then(function (restored) {
-                if (result.read) dismissConversationNotifications(title);
+                if (result.read) {
+                    const rowTitle = getConversationTitle(row);
+                    dismissConversationNotifications(rowTitle || title);
+                    if (title && rowTitle && title !== rowTitle) {
+                        dismissConversationNotifications(title);
+                    }
+                }
                 scheduleBadgeSync();
-                if (!result.read) return { ok: false, detail: 'Could not mark as read' };
-                if (!restored) return { ok: false, detail: 'Marked as read, but could not go back to the open conversation' };
-                return { ok: true, detail: 'Marked as read' };
+                if (!result.read) return { ok: false, detail: 'Could not mark as read', resolved: resolved };
+                if (!restored) {
+                    return {
+                        ok: false,
+                        detail: 'Marked as read, but could not go back to the open conversation',
+                        resolved: resolved
+                    };
+                }
+                return { ok: true, detail: 'Marked as read', resolved: resolved };
             });
         });
     }
@@ -1447,7 +1517,8 @@
                 photo: getConversationPhoto(el),
                 time: getConversationTime(el),
                 unread: isConversationItemUnread(el),
-                canReply: titleCounts.get(title) === 1
+                canReply: titleCounts.get(title) === 1,
+                href: getConversationHref(el)
             });
         }
         return list;
@@ -1603,23 +1674,31 @@
     // empty), or 'use_here' (move the session here; title is empty). Reports
     // the outcome back so the popover can say whether it worked, with a
     // detail of what was done for the actions that have one.
-    function handlePopoverAction(title, action, text) {
+    function handlePopoverAction(title, action, text, href) {
         let done;
         if (action === 'reply') done = replyToConversation(title, text);
         else if (action === 'read') done = markConversationRead(title);
         else if (action === 'open') done = openConversationByTitle(title).then(function (row) { return !!row; });
-        else if (action === 'mark_read') done = markConversationReadQuietly(title);
+        else if (action === 'mark_read') done = markConversationReadQuietly(title, href);
         else if (action === 'mark_all_read') done = markAllConversationsRead();
         else if (action === 'use_here') done = Promise.resolve(useSessionHere());
         else done = Promise.resolve(false);
         return done.then(function (result) {
-            if (result && typeof result === 'object') return { ok: !!result.ok, detail: String(result.detail || '') };
-            return { ok: !!result, detail: '' };
+            if (result && typeof result === 'object') {
+                return {
+                    ok: !!result.ok,
+                    detail: String(result.detail || ''),
+                    resolved: result.resolved ? String(result.resolved) : ''
+                };
+            }
+            return { ok: !!result, detail: '', resolved: '' };
         }, function () {
-            return { ok: false, detail: '' };
+            return { ok: false, detail: '', resolved: '' };
         }).then(function (result) {
             const report = { title: title, action: action, ok: result.ok };
             if (result.detail) report.detail = result.detail;
+            if (href) report.href = href;
+            if (result.resolved) report.resolved = result.resolved;
             send('popover_action_done', report);
             syncRecentConversations();
             return result.ok;
@@ -1926,13 +2005,109 @@
     // before its conversations show, so the popover doesn't call the list
     // empty while it fills); or '' on any other page. Rust keeps the latest
     // state, so it is only sent when it changes.
+    const PAIRING_QR_SELECTOR = 'mw-qr-code, mws-qr-code, [data-e2e-qr-code]';
+    // Lower-case phrases from Google Messages' pairing / QR screens, matched
+    // against short visible UI elements (and aria-label / alt / title) when no
+    // main UI is showing. Kept small and pinned by tests.
+    const PAIRING_WORDING = [
+        'pair with qr code',
+        'scan qr code',
+        'scan the qr code',
+        'qr code',
+        'pair your phone',
+        'pair a device',
+        'device pairing',
+        'link your phone'
+    ];
+    const PAIRING_LABEL_MAX = 200;
+    const PAIRING_SKIP_TAGS = {
+        SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1,
+        HEAD: 1, META: 1, LINK: 1, TITLE: 1
+    };
+
+    function matchesPairingWording(lowerText) {
+        return PAIRING_WORDING.some(function (phrase) {
+            return lowerText.indexOf(phrase) !== -1;
+        });
+    }
+
+    function pairingElementText(el) {
+        let text = '';
+        const walk = function (node) {
+            if (text.length > PAIRING_LABEL_MAX + 1) return;
+            if (node.nodeType === 3) { text += node.nodeValue; return; }
+            if (node.nodeType !== 1) return;
+            if (PAIRING_SKIP_TAGS[node.tagName]) return;
+            for (let i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
+        };
+        walk(el);
+        return normalizeText(text).toLowerCase();
+    }
+
+    // Walks light DOM and open shadow roots for QR / phone-pairing affordances.
+    // Only called when no main UI is present.
+    function detectPairingScreen() {
+        const entries = deepElements();
+        for (let i = 0; i < entries.length; i++) {
+            const el = entries[i].el;
+            if (el.matches && el.matches(PAIRING_QR_SELECTOR)) return true;
+            if (PAIRING_SKIP_TAGS[el.tagName]) continue;
+            if (!isElementVisible(el)) continue;
+            const label = normalizeText(
+                (el.getAttribute('aria-label') || '') + ' ' +
+                (el.getAttribute('alt') || '') + ' ' +
+                (el.getAttribute('title') || '')
+            ).toLowerCase();
+            if (label && label.length <= PAIRING_LABEL_MAX && matchesPairingWording(label)) {
+                return true;
+            }
+            const text = pairingElementText(el);
+            if (text && text.length <= PAIRING_LABEL_MAX && matchesPairingWording(text)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function resetLoadingFallback() {
+        loadingWithoutMainUiSince = 0;
+        if (loadingFallbackTimer) {
+            clearTimeout(loadingFallbackTimer);
+            loadingFallbackTimer = null;
+        }
+    }
+
+    function scheduleLoadingFallback(remainingMs) {
+        if (loadingFallbackTimer) return;
+        loadingFallbackTimer = setTimeout(function () {
+            loadingFallbackTimer = null;
+            checkSessionState();
+        }, Math.max(0, remainingMs));
+    }
+
     function readConnectionState(otherSession) {
-        if (location.host === 'accounts.google.com') return 'signed-out';
-        if (!onMessagesHost()) return '';
-        if (otherSession) return 'elsewhere';
-        if (navigator.onLine === false) return 'offline';
-        if (detectConnectionProblem()) return 'phone';
+        if (location.host === 'accounts.google.com') {
+            resetLoadingFallback();
+            return 'signed-out';
+        }
+        if (!onMessagesHost()) {
+            resetLoadingFallback();
+            return '';
+        }
+        if (otherSession) {
+            resetLoadingFallback();
+            return 'elsewhere';
+        }
+        if (navigator.onLine === false) {
+            resetLoadingFallback();
+            return 'offline';
+        }
+        if (detectConnectionProblem()) {
+            resetLoadingFallback();
+            return 'phone';
+        }
         if (hasMainUi()) {
+            resetLoadingFallback();
             if (!mainUiSeenAt) mainUiSeenAt = Date.now();
             if (document.querySelector('mws-conversation-list-item') ||
                 Date.now() - mainUiSeenAt >= EMPTY_LIST_GRACE_MS) {
@@ -1940,10 +2115,22 @@
             }
             return 'loading';
         }
-        if (location.pathname.indexOf('/authentication') !== -1 ||
-            document.querySelector('mw-qr-code, mws-qr-code, [data-e2e-qr-code]')) {
+        mainUiSeenAt = 0;
+        if (location.pathname.indexOf('/authentication') !== -1 || detectPairingScreen()) {
+            resetLoadingFallback();
             return 'signed-out';
         }
+        const now = Date.now();
+        if (!loadingWithoutMainUiSince) loadingWithoutMainUiSince = now;
+        const elapsed = now - loadingWithoutMainUiSince;
+        if (elapsed >= LOADING_SIGNED_OUT_FALLBACK_MS) {
+            if (loadingFallbackTimer) {
+                clearTimeout(loadingFallbackTimer);
+                loadingFallbackTimer = null;
+            }
+            return 'signed-out';
+        }
+        scheduleLoadingFallback(LOADING_SIGNED_OUT_FALLBACK_MS - elapsed);
         return 'loading';
     }
 
@@ -2198,7 +2385,16 @@
     // the list really is empty.
     let lastConnectionState = null;
     let mainUiSeenAt = 0;
+    let loadingWithoutMainUiSince = 0;
+    let loadingFallbackTimer = null;
     const EMPTY_LIST_GRACE_MS = 5000;
+    // Markup-proof fallback: if the page stays in 'loading' with no main UI
+    // for this long continuously, report 'signed-out' so an unpaired page with
+    // unfamiliar markup never sits at "Connecting…" forever.
+    const LOADING_SIGNED_OUT_FALLBACK_MS =
+        typeof window.__GM_LOADING_SIGNED_OUT_MS === 'number' && window.__GM_LOADING_SIGNED_OUT_MS >= 0
+            ? window.__GM_LOADING_SIGNED_OUT_MS
+            : 15000;
     const SESSION_CHECK_DELAY_MS = 150;
 
     // Observers

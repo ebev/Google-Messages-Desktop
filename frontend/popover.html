@@ -951,7 +951,7 @@
           const head = element('div', 'conv-head');
           head.appendChild(element('span', 'dot'));
           head.appendChild(element('span', 'name', conv.title));
-          if (conv.unread && conv.canReply) head.appendChild(buildMarkReadButton(conv));
+          if (conv.unread && (conv.canReply || conv.href)) head.appendChild(buildMarkReadButton(conv));
           if (conv.time) head.appendChild(element('span', 'time', conv.time));
           body.appendChild(head);
           body.appendChild(element('div', 'snippet', conv.snippet));
@@ -1018,24 +1018,27 @@
 
       function pendingStatus(conv, action) {
         if (action === 'reply') return 'Sending to ' + conv.title + '…';
-        if (action === 'mark_read') return 'Marking ' + conv.title + ' as read…';
+        if (action === 'mark_read') return conv.title ? 'Marking ' + conv.title + ' as read…' : 'Marking as read…';
         return 'Marking as read…';
       }
 
       // Asks Rust to have the page carry out an action on this conversation.
       function runActionFor(conv, action, text) {
         if (!conv || pending) return;
+        const href = conv.href || '';
         if (action === 'open') {
           invoke('popover_action', { title: conv.title, action: 'open', text: '' }).catch(function () {});
           return;
         }
-        pending = { title: conv.title, action: action, text: text };
+        pending = { title: conv.title, href: href, action: action, text: text };
         setStatus(pendingStatus(conv, action), '');
         render();
         pendingTimer = setTimeout(function () {
           finishAction(false, 'No response from Messages. Open it to check.');
         }, ACTION_TIMEOUT_MS);
-        invoke('popover_action', { title: conv.title, action: action, text: text }).catch(function () {
+        const args = { title: conv.title, action: action, text: text };
+        if (action === 'mark_read' && href) args.href = href;
+        invoke('popover_action', args).catch(function () {
           finishAction(false, 'Could not reach Messages.');
         });
       }
@@ -1177,9 +1180,20 @@
         refresh().then(focusReply);
       };
 
+      // Matches a completion against the in-flight action. When an href was
+      // carried, matches by href so empty or drifted titles still complete
+      // while a completion for a different conversation's href is ignored.
+      function matchesPending(pendingAction, title, action, href) {
+        if (!pendingAction || pendingAction.action !== action) return false;
+        if (pendingAction.href && href) return pendingAction.href === href;
+        if (pendingAction.href && !href) return !!pendingAction.title && pendingAction.title === title;
+        return pendingAction.title === title;
+      }
+
       // `detail` is what the page did, for the actions that say ("Marked 7
-      // read"); undefined for the others.
-      window.__gmPopoverActionDone = function (title, action, ok, detail) {
+      // read"); undefined for the others. `href` is echoed when the action
+      // carried a conversation link path.
+      window.__gmPopoverActionDone = function (title, action, ok, detail, href) {
         if (action === 'use_here') {
           // On success, wait for the page to report it is connected.
           if (!ok) finishMove(false);
@@ -1189,10 +1203,10 @@
           finishMarkAll(!!ok, detail || (ok ? 'Marked all read' : 'Could not mark all read.'));
           return;
         }
-        if (!pending || pending.title !== title || pending.action !== action) return;
+        if (!matchesPending(pending, title, action, href)) return;
         let message;
         if (action === 'reply') {
-          message = ok ? 'Sent to ' + title : 'Not sent. Check Messages for your reply.';
+          message = ok ? 'Sent to ' + (title || pending.title) : 'Not sent. Check Messages for your reply.';
         } else if (action === 'mark_read') {
           message = detail || (ok ? 'Marked as read' : 'Could not mark as read.');
         } else {

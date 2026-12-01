@@ -276,6 +276,9 @@ struct RecentConversation {
     can_reply: bool,
     // The contact's photo as a data:image URL (or an https URL), or empty.
     photo: String,
+    // The row's Messages conversation link path (e.g. "/web/conversations/<id>"),
+    // or empty when the row has no link.
+    href: String,
 }
 
 // Everything the popover page needs to draw itself.
@@ -2921,6 +2924,22 @@ fn checked_photo(photo: String) -> String {
     }
 }
 
+// Longest Messages conversation link path kept on a RecentConversation or
+// forwarded through popover_action / popover_action_done.
+const MAX_CONVERSATION_HREF_CHARS: usize = 200;
+
+fn checked_conversation_href(href: String) -> String {
+    let trimmed = href.trim();
+    if trimmed.starts_with("/web/conversations/")
+        && trimmed.len() <= MAX_CONVERSATION_HREF_CHARS
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
 #[tauri::command]
 fn set_recent_conversations(app: tauri::AppHandle, conversations: Vec<RecentConversation>) {
     let conversations: Vec<RecentConversation> = conversations
@@ -2931,6 +2950,7 @@ fn set_recent_conversations(app: tauri::AppHandle, conversations: Vec<RecentConv
             snippet: truncate_chars(&c.snippet, 500),
             time: truncate_chars(&c.time, 40),
             photo: checked_photo(c.photo),
+            href: checked_conversation_href(c.href),
             ..c
         })
         .collect();
@@ -3034,10 +3054,15 @@ const POPOVER_PAGE_ACTIONS: [&str; 5] = ["reply", "read", "mark_read", "mark_all
 const MAX_ACTION_DETAIL_CHARS: usize = 200;
 
 // The script that hands a popover action to the page, or None for an action
-// the page does not handle. "mark_read" acts on the titled conversation;
-// "mark_all_read" and "use_here" have no conversation, so their title is
-// empty.
-fn popover_page_action_script(title: &str, action: &str, text: &str) -> Option<String> {
+// the page does not handle. "mark_read" acts on the row identified by href
+// (when present) or title; "mark_all_read" and "use_here" have no
+// conversation, so their title is empty.
+fn popover_page_action_script(
+    title: &str,
+    action: &str,
+    text: &str,
+    href: Option<&str>,
+) -> Option<String> {
     if !POPOVER_PAGE_ACTIONS.contains(&action) {
         return None;
     }
@@ -3048,33 +3073,107 @@ fn popover_page_action_script(title: &str, action: &str, text: &str) -> Option<S
     ) else {
         return None;
     };
-    Some(format!(
-        "window.__gmPopoverAction && window.__gmPopoverAction({title}, {action}, {text});"
-    ))
+    let clean_href = href
+        .map(|h| checked_conversation_href(h.to_string()))
+        .filter(|h| !h.is_empty());
+    match clean_href {
+        Some(h) => {
+            let Ok(href_json) = serde_json::to_string(&h) else {
+                return None;
+            };
+            Some(format!(
+                "window.__gmPopoverAction && window.__gmPopoverAction({title}, {action}, {text}, {href_json});"
+            ))
+        }
+        None => Some(format!(
+            "window.__gmPopoverAction && window.__gmPopoverAction({title}, {action}, {text});"
+        )),
+    }
 }
 
 // The script that tells the popover how an action went; the detail (what the
-// page did, e.g. "Marked 7 read") is null when the page gave none.
-fn popover_action_done_script(title: &str, action: &str, ok: bool, detail: Option<&str>) -> String {
+// page did, e.g. "Marked 7 read") is null when the page gave none. When a
+// valid conversation href was carried, it is echoed as the 5th argument so
+// pending-action matching works even if the title drifted or was empty.
+fn popover_action_done_script(
+    title: &str,
+    action: &str,
+    ok: bool,
+    detail: Option<&str>,
+    href: Option<&str>,
+) -> String {
     let detail = detail.map(|detail| truncate_chars(detail, MAX_ACTION_DETAIL_CHARS));
     let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
     let action = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string());
     let detail = serde_json::to_string(&detail).unwrap_or_else(|_| "null".to_string());
-    format!(
-        "window.__gmPopoverActionDone && window.__gmPopoverActionDone({title}, {action}, {ok}, {detail});"
-    )
+    let clean_href = href
+        .map(|h| checked_conversation_href(h.to_string()))
+        .filter(|h| !h.is_empty());
+    match clean_href.and_then(|h| serde_json::to_string(&h).ok()) {
+        Some(href_json) => format!(
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone({title}, {action}, {ok}, {detail}, {href_json});"
+        ),
+        None => format!(
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone({title}, {action}, {ok}, {detail});"
+        ),
+    }
+}
+
+// Strips any conversation title from a mark_read outcome detail before writing
+// it to the public diagnostics ring.
+fn sanitize_mark_read_detail(detail: Option<&str>) -> String {
+    let raw = detail.unwrap_or("").trim();
+    if raw.starts_with("More than one conversation is named ") {
+        "More than one conversation with the same name".to_string()
+    } else {
+        truncate_chars(raw, MAX_ACTION_DETAIL_CHARS)
+    }
+}
+
+fn format_mark_read_diagnostic(ok: bool, resolved: Option<&str>, detail: Option<&str>) -> String {
+    let resolved = match resolved {
+        Some("href") => "href",
+        Some("title") => "title",
+        Some("refused") => "refused",
+        _ => "unknown",
+    };
+    let detail = sanitize_mark_read_detail(detail);
+    if detail.is_empty() {
+        format!("mark_read: ok={ok} resolved={resolved}")
+    } else {
+        format!("mark_read: ok={ok} resolved={resolved} {detail}")
+    }
+}
+
+fn popover_action_done_diagnostic_line(
+    action: &str,
+    ok: bool,
+    resolved: Option<&str>,
+    detail: Option<&str>,
+) -> Option<String> {
+    match action {
+        "mark_all_read" => Some(format!("mark_all_read: ok={ok} {}", detail.unwrap_or(""))),
+        "mark_read" => Some(format_mark_read_diagnostic(ok, resolved, detail)),
+        _ => None,
+    }
 }
 
 // Something chosen in the popover: "reply" (with text), "read" or "open" a
-// conversation, "mark_read" a conversation without leaving the open one, or
-// "mark_all_read" every unread conversation; or "use_here" to move the
-// session from another computer to this app. The page carries those out and
-// reports on them through popover_action_done. "pause_notifications"
-// (duration in text: "1h" or "tomorrow") or "unpause"; or "show" the main
-// window, open "settings", or "quit" are done here. Returns false for an
-// unknown action.
+// conversation, "mark_read" a conversation without leaving the open one
+// (carrying an optional conversation href path), or "mark_all_read" every
+// unread conversation; or "use_here" to move the session from another
+// computer to this app. The page carries those out and reports on them
+// through popover_action_done. "pause_notifications" (duration in text: "1h"
+// or "tomorrow") or "unpause"; or "show" the main window, open "settings", or
+// "quit" are done here. Returns false for an unknown action.
 #[tauri::command]
-fn popover_action(app: tauri::AppHandle, title: String, action: String, text: String) -> bool {
+fn popover_action(
+    app: tauri::AppHandle,
+    title: String,
+    action: String,
+    text: String,
+    href: Option<String>,
+) -> bool {
     ipc_log!("popover_action: {action}");
     match action.as_str() {
         "reply" | "read" | "mark_read" | "mark_all_read" | "use_here" => {}
@@ -3118,7 +3217,7 @@ fn popover_action(app: tauri::AppHandle, title: String, action: String, text: St
         }
         _ => return false,
     }
-    if let Some(script) = popover_page_action_script(&title, &action, &text) {
+    if let Some(script) = popover_page_action_script(&title, &action, &text, href.as_deref()) {
         eval_in_main(&app, &script);
     }
     true
@@ -3126,7 +3225,8 @@ fn popover_action(app: tauri::AppHandle, title: String, action: String, text: St
 
 // Called by the page when a popover action finishes; passes the outcome on,
 // with the page's detail of what it did when there is one (the popover may
-// have been closed meanwhile, so the detail is logged too).
+// have been closed meanwhile, so mark_read and mark_all_read outcomes are
+// written to the diagnostics ring too).
 #[tauri::command]
 fn popover_action_done(
     app: tauri::AppHandle,
@@ -3134,23 +3234,24 @@ fn popover_action_done(
     action: String,
     ok: bool,
     detail: Option<String>,
+    href: Option<String>,
+    resolved: Option<String>,
 ) {
     ipc_log!(
-        "popover_action_done: {action} ok={ok} {}",
+        "popover_action_done: {action} ok={ok} resolved={} {}",
+        resolved.as_deref().unwrap_or("-"),
         detail.as_deref().unwrap_or("")
     );
-    // Mark-all-read runs on after the popover closes; its outcome (a count
-    // and a reason, never a conversation name) goes in the diagnostics ring
-    // so it can be checked later.
-    if action == "mark_all_read" {
-        record_diagnostic_line(&format!(
-            "mark_all_read: ok={ok} {}",
-            detail.as_deref().unwrap_or("")
-        ));
+    // Mark-read and mark-all-read outcomes (never a conversation title or
+    // href) go in the diagnostics ring so failures can be checked later.
+    if let Some(line) =
+        popover_action_done_diagnostic_line(&action, ok, resolved.as_deref(), detail.as_deref())
+    {
+        record_diagnostic_line(&line);
     }
     eval_in_popover(
         &app,
-        &popover_action_done_script(&title, &action, ok, detail.as_deref()),
+        &popover_action_done_script(&title, &action, ok, detail.as_deref(), href.as_deref()),
     );
 }
 
@@ -4621,7 +4722,7 @@ mod tests {
     // title; "mark_all_read" has no conversation, so its title is empty.
     #[test]
     fn popover_mark_read_is_handed_to_the_page_with_its_title() {
-        let script = popover_page_action_script("Al \"ice\"", "mark_read", "")
+        let script = popover_page_action_script("Al \"ice\"", "mark_read", "", None)
             .expect("mark_read is a page action");
         assert_eq!(
             script,
@@ -4632,19 +4733,19 @@ mod tests {
     #[test]
     fn popover_mark_all_read_is_handed_to_the_page_without_a_title() {
         assert_eq!(
-            popover_page_action_script("", "mark_all_read", "").as_deref(),
+            popover_page_action_script("", "mark_all_read", "", None).as_deref(),
             Some("window.__gmPopoverAction && window.__gmPopoverAction(\"\", \"mark_all_read\", \"\");")
         );
         // The popover sends no title; one would be ignored by the page, but
         // the script must not be built differently because of it.
-        assert!(popover_page_action_script("Alice", "mark_all_read", "").is_some());
+        assert!(popover_page_action_script("Alice", "mark_all_read", "", None).is_some());
     }
 
     #[test]
     fn popover_page_actions_are_exactly_the_ones_the_page_handles() {
         for action in ["reply", "read", "mark_read", "mark_all_read", "use_here"] {
             assert!(
-                popover_page_action_script("x", action, "").is_some(),
+                popover_page_action_script("x", action, "", None).is_some(),
                 "{action}"
             );
         }
@@ -4659,7 +4760,7 @@ mod tests {
             "delete",
         ] {
             assert!(
-                popover_page_action_script("x", action, "").is_none(),
+                popover_page_action_script("x", action, "", None).is_none(),
                 "{action}"
             );
         }
@@ -4671,17 +4772,155 @@ mod tests {
     #[test]
     fn popover_action_done_passes_the_detail_on() {
         assert_eq!(
-            popover_action_done_script("Bob", "mark_read", true, Some("Marked as read")),
+            popover_action_done_script("Bob", "mark_read", true, Some("Marked as read"), None),
             "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"mark_read\", true, \"Marked as read\");"
         );
         assert_eq!(
-            popover_action_done_script("Bob", "reply", false, None),
+            popover_action_done_script("Bob", "reply", false, None, None),
             "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"reply\", false, null);"
         );
         let long = "x".repeat(MAX_ACTION_DETAIL_CHARS + 50);
-        let script = popover_action_done_script("", "mark_all_read", true, Some(&long));
+        let script = popover_action_done_script("", "mark_all_read", true, Some(&long), None);
         assert!(script.contains(&"x".repeat(MAX_ACTION_DETAIL_CHARS)));
         assert!(!script.contains(&"x".repeat(MAX_ACTION_DETAIL_CHARS + 1)));
+    }
+
+    #[test]
+    fn recent_conversation_href_accepts_only_messages_conversation_paths() {
+        assert_eq!(
+            checked_conversation_href("/web/conversations/12345".to_string()),
+            "/web/conversations/12345"
+        );
+        assert_eq!(
+            checked_conversation_href("  /web/conversations/abc  ".to_string()),
+            "/web/conversations/abc"
+        );
+        for bad in [
+            "",
+            "/web/welcome",
+            "https://messages.google.com/web/conversations/1",
+            "javascript:alert(1)",
+            "/web/conversations/1\n2",
+            "/web/conversations/a b",
+            &format!(
+                "/web/conversations/{}",
+                "x".repeat(MAX_CONVERSATION_HREF_CHARS)
+            ),
+        ] {
+            assert_eq!(
+                checked_conversation_href(bad.to_string()),
+                "",
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn popover_page_action_script_passes_valid_href_when_present() {
+        assert_eq!(
+            popover_page_action_script(
+                "Alice",
+                "mark_read",
+                "",
+                Some("/web/conversations/42"),
+            )
+            .as_deref(),
+            Some("window.__gmPopoverAction && window.__gmPopoverAction(\"Alice\", \"mark_read\", \"\", \"/web/conversations/42\");")
+        );
+        // Invalid or empty href is ignored and falls back to the 3-arg call.
+        assert_eq!(
+            popover_page_action_script("Alice", "mark_read", "", Some("javascript:alert(1)"))
+                .as_deref(),
+            Some("window.__gmPopoverAction && window.__gmPopoverAction(\"Alice\", \"mark_read\", \"\");")
+        );
+    }
+
+    #[test]
+    fn popover_action_done_script_passes_href_when_present() {
+        assert_eq!(
+            popover_action_done_script(
+                "Bob",
+                "mark_read",
+                true,
+                Some("Marked as read"),
+                Some("/web/conversations/9"),
+            ),
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"mark_read\", true, \"Marked as read\", \"/web/conversations/9\");"
+        );
+        assert_eq!(
+            popover_action_done_script(
+                "Bob",
+                "mark_read",
+                true,
+                Some("Marked as read"),
+                Some("https://evil.example/x"),
+            ),
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"mark_read\", true, \"Marked as read\");"
+        );
+    }
+
+    #[test]
+    fn mark_read_diagnostic_records_outcome_and_resolution_without_leaking_titles() {
+        assert_eq!(
+            popover_action_done_diagnostic_line(
+                "mark_read",
+                true,
+                Some("href"),
+                Some("Marked as read"),
+            )
+            .as_deref(),
+            Some("mark_read: ok=true resolved=href Marked as read")
+        );
+        assert_eq!(
+            popover_action_done_diagnostic_line(
+                "mark_read",
+                true,
+                Some("title"),
+                Some("Already read"),
+            )
+            .as_deref(),
+            Some("mark_read: ok=true resolved=title Already read")
+        );
+        let dup = popover_action_done_diagnostic_line(
+            "mark_read",
+            false,
+            Some("refused"),
+            Some("More than one conversation is named \"Alice Secret\""),
+        )
+        .expect("mark_read writes a diagnostic line");
+        assert_eq!(
+            dup,
+            "mark_read: ok=false resolved=refused More than one conversation with the same name"
+        );
+        assert!(!dup.contains("Alice Secret"));
+        assert_eq!(
+            popover_action_done_diagnostic_line(
+                "mark_read",
+                false,
+                Some("refused"),
+                Some("Conversation not found"),
+            )
+            .as_deref(),
+            Some("mark_read: ok=false resolved=refused Conversation not found")
+        );
+        assert_eq!(
+            popover_action_done_diagnostic_line("mark_read", false, None, None).as_deref(),
+            Some("mark_read: ok=false resolved=unknown")
+        );
+        assert_eq!(
+            popover_action_done_diagnostic_line(
+                "mark_all_read",
+                true,
+                None,
+                Some("Marked 3 read"),
+            )
+            .as_deref(),
+            Some("mark_all_read: ok=true Marked 3 read")
+        );
+        assert_eq!(
+            popover_action_done_diagnostic_line("reply", true, None, None),
+            None
+        );
     }
 
     #[test]
@@ -5644,6 +5883,7 @@ mod tests {
             unread: true,
             can_reply: true,
             photo: "https://lh3.googleusercontent.com/secret-avatar".to_string(),
+            href: "/web/conversations/secret-conv-999".to_string(),
         }];
         let history = vec![
             ConnectionTransition {
@@ -5727,6 +5967,7 @@ mod tests {
             "555-867-5309",
             "867-5309",
             "secret-avatar",
+            "secret-conv-999",
             "secret-token-xyz",
             "corp.internal",
             "🦄",
