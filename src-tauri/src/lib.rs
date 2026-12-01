@@ -436,11 +436,7 @@ fn should_suppress_notification(
     *kind != NotificationKind::Takeover && is_paused(paused_until, now_secs)
 }
 
-fn pause_until_for_duration(
-    duration: &str,
-    now_secs: i64,
-    utc_offset_secs: i64,
-) -> Option<i64> {
+fn pause_until_for_duration(duration: &str, now_secs: i64, utc_offset_secs: i64) -> Option<i64> {
     match duration {
         "1h" => Some(pause_until_1h(now_secs)),
         "tomorrow" => Some(pause_until_tomorrow_8am(now_secs, utc_offset_secs)),
@@ -450,7 +446,11 @@ fn pause_until_for_duration(
 
 fn tm_offset_secs(local: (i32, i32, i32, i32, i32), utc: (i32, i32, i32, i32, i32)) -> i64 {
     let day_diff = if local.0 != utc.0 {
-        if local.0 > utc.0 { 1 } else { -1 }
+        if local.0 > utc.0 {
+            1
+        } else {
+            -1
+        }
     } else {
         local.1 - utc.1
     };
@@ -487,16 +487,27 @@ fn local_utc_offset_secs(epoch_secs: i64) -> i64 {
     let mut local = std::mem::MaybeUninit::<Tm>::zeroed();
     let mut utc = std::mem::MaybeUninit::<Tm>::zeroed();
     unsafe {
-        if localtime_r(&t, local.as_mut_ptr()).is_null()
-            || gmtime_r(&t, utc.as_mut_ptr()).is_null()
+        if localtime_r(&t, local.as_mut_ptr()).is_null() || gmtime_r(&t, utc.as_mut_ptr()).is_null()
         {
             return 0;
         }
         let local = local.assume_init();
         let utc = utc.assume_init();
         tm_offset_secs(
-            (local.tm_year, local.tm_yday, local.tm_hour, local.tm_min, local.tm_sec),
-            (utc.tm_year, utc.tm_yday, utc.tm_hour, utc.tm_min, utc.tm_sec),
+            (
+                local.tm_year,
+                local.tm_yday,
+                local.tm_hour,
+                local.tm_min,
+                local.tm_sec,
+            ),
+            (
+                utc.tm_year,
+                utc.tm_yday,
+                utc.tm_hour,
+                utc.tm_min,
+                utc.tm_sec,
+            ),
         )
     }
 }
@@ -531,8 +542,20 @@ fn local_utc_offset_secs(epoch_secs: i64) -> i64 {
         let local = local.assume_init();
         let utc = utc.assume_init();
         tm_offset_secs(
-            (local.tm_year, local.tm_yday, local.tm_hour, local.tm_min, local.tm_sec),
-            (utc.tm_year, utc.tm_yday, utc.tm_hour, utc.tm_min, utc.tm_sec),
+            (
+                local.tm_year,
+                local.tm_yday,
+                local.tm_hour,
+                local.tm_min,
+                local.tm_sec,
+            ),
+            (
+                utc.tm_year,
+                utc.tm_yday,
+                utc.tm_hour,
+                utc.tm_min,
+                utc.tm_sec,
+            ),
         )
     }
 }
@@ -3979,10 +4002,16 @@ mod tests {
         let m = 60;
 
         // UTC (offset 0): before 08:00 -> same day 08:00.
-        assert_eq!(pause_until_tomorrow_8am(day0 + 7 * h + 30 * m, 0), day0 + 8 * h);
+        assert_eq!(
+            pause_until_tomorrow_8am(day0 + 7 * h + 30 * m, 0),
+            day0 + 8 * h
+        );
         assert_eq!(pause_until_tomorrow_8am(day0 + 8 * h - 1, 0), day0 + 8 * h);
         // At or after 08:00 -> next day 08:00.
-        assert_eq!(pause_until_tomorrow_8am(day0 + 8 * h, 0), day0 + 86_400 + 8 * h);
+        assert_eq!(
+            pause_until_tomorrow_8am(day0 + 8 * h, 0),
+            day0 + 86_400 + 8 * h
+        );
         assert_eq!(
             pause_until_tomorrow_8am(day0 + 17 * h + 45 * m, 0),
             day0 + 86_400 + 8 * h
@@ -4108,6 +4137,9 @@ mod tests {
         );
         // Platform lookup produces a plausible offset within [-12h, +14h].
         let offset = local_utc_offset_secs(now_epoch_secs_i64());
-        assert!((-12 * 3_600..=14 * 3_600).contains(&offset), "offset={offset}");
+        assert!(
+            (-12 * 3_600..=14 * 3_600).contains(&offset),
+            "offset={offset}"
+        );
     }
 }
