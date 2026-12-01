@@ -1064,13 +1064,20 @@
     function openConversationByTitle(title) {
         const rows = findConversationRows(title);
         if (rows.length !== 1) return Promise.resolve(null);
-        const row = rows[0];
+        return openConversationRow(rows[0], title);
+    }
+
+    // Opens this sidebar row's conversation (clicking it, as the user would)
+    // and resolves to the row once the page is showing it, or to null if that
+    // cannot be confirmed within the timeout. With a title, the row must
+    // still carry it, since the list can re-render while we wait. Resolves at
+    // once if the conversation is already open.
+    function openConversationRow(row, title) {
         if (!isConversationOpen(row)) {
             (conversationRowLink(row) || row).click();
         }
         return waitFor(function () {
-            // Re-check the title too: the list can re-render while we wait.
-            return isConversationOpen(row) && getConversationTitle(row) === title ? row : null;
+            return isConversationOpen(row) && (!title || getConversationTitle(row) === title) ? row : null;
         }, ACTION_TIMEOUT_MS);
     }
 
@@ -1124,6 +1131,297 @@
         if (action === 'reply') return replyToConversation(title, text);
         if (action === 'read') return markConversationRead(title);
         return Promise.resolve(false);
+    }
+
+    // --- Mark read from the tray popover ---
+    // Messages has no API for this either, and marking read must not leave
+    // the page on another conversation. Each sidebar row has an options menu
+    // (the "⋮" button, `button.menu-button`), which on some builds offers
+    // "Mark as read": that is tried first, since it leaves the open
+    // conversation alone. Where the menu has no such item (other builds only
+    // offer "Mark as unread"), the conversation is opened, which marks it
+    // read, and the conversation that was open before is put back afterwards.
+    // A conversation counts as marked only once its row shows read, and one
+    // that is not unread is never touched.
+
+    // The sidebar row whose conversation the page is showing, if any.
+    function findOpenConversationRow() {
+        const items = document.querySelectorAll('mws-conversation-list-item');
+        for (let i = 0; i < items.length; i++) {
+            if (isConversationOpen(items[i])) return items[i];
+        }
+        return null;
+    }
+
+    // The row whose link has this address.
+    function findConversationRowByHref(href) {
+        if (!href) return null;
+        const items = document.querySelectorAll('mws-conversation-list-item');
+        for (let i = 0; i < items.length; i++) {
+            const link = conversationRowLink(items[i]);
+            if (link && link.getAttribute('href') === href) return items[i];
+        }
+        return null;
+    }
+
+    // Where the page is before marking: the open conversation's row, with
+    // its title and address to find it again, and the page's address.
+    function snapshotOpenConversation() {
+        const row = findOpenConversationRow();
+        const link = row ? conversationRowLink(row) : null;
+        return {
+            row: row,
+            title: row ? getConversationTitle(row) : '',
+            href: link ? link.getAttribute('href') : '',
+            path: location.pathname
+        };
+    }
+
+    // The visible items of an open menu.
+    function visibleMenuItems() {
+        const items = document.querySelectorAll(MENU_ITEM_SELECTOR);
+        const visible = [];
+        for (let i = 0; i < items.length; i++) {
+            if (isElementVisible(items[i])) visible.push(items[i]);
+        }
+        return visible;
+    }
+
+    // A menu item's label: its text without any icon's.
+    function menuItemLabel(el) {
+        let text = '';
+        const walk = function (node) {
+            if (node.nodeType === 3) { text += node.nodeValue; return; }
+            if (node.nodeType !== 1) return;
+            if (node.matches && node.matches('mat-icon, svg, [aria-hidden="true"]')) return;
+            for (let i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
+        };
+        walk(el);
+        return text.replace(/\s+/g, ' ').trim();
+    }
+
+    // Closes a menu the page has open, as the user would (Escape, then the
+    // overlay backdrop if one is left). Resolves to true once no item shows.
+    function closeOpenMenu() {
+        if (!visibleMenuItems().length) return Promise.resolve(true);
+        const target = document.activeElement || document.body;
+        target.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+        }));
+        const backdrop = document.querySelector('.cdk-overlay-backdrop');
+        if (backdrop) backdrop.click();
+        return waitFor(function () {
+            return visibleMenuItems().length === 0;
+        }, MENU_STEP_TIMEOUT_MS).then(function (closed) { return !!closed; });
+    }
+
+    // Marks this unread row read through its options menu. Resolves to true
+    // once the row shows read; to false when the row has no menu button,
+    // another menu is already open (left to the user), the menu has no
+    // "Mark as read" (remembered for this page, so no further menus are
+    // opened for nothing), or the row did not flip. The menu is closed again
+    // whatever happens. Only an item labelled exactly "Mark as read" is ever
+    // clicked.
+    function markRowReadViaMenu(row) {
+        if (rowMenuMarkReadUnavailable) return Promise.resolve(false);
+        let button = null;
+        for (let i = 0; i < ROW_MENU_BUTTON_SELECTORS.length && !button; i++) {
+            button = row.querySelector(ROW_MENU_BUTTON_SELECTORS[i]);
+        }
+        if (!button) return Promise.resolve(false);
+        if (visibleMenuItems().length) return Promise.resolve(false);
+        button.click();
+        let itemsSeenAt = 0;
+        return waitFor(function () {
+            const items = visibleMenuItems();
+            if (!items.length) return null;
+            const matches = items.filter(function (el) { return MARK_READ_ITEM_RE.test(menuItemLabel(el)); });
+            if (matches.length === 1) return matches[0];
+            // The menu is open without the item; give it a moment to finish
+            // rendering before taking that as the answer.
+            if (!itemsSeenAt) itemsSeenAt = Date.now();
+            return Date.now() - itemsSeenAt >= MENU_RENDER_GRACE_MS ? 'no-item' : null;
+        }, MENU_STEP_TIMEOUT_MS).then(function (found) {
+            if (!found || found === 'no-item') {
+                if (found === 'no-item') rowMenuMarkReadUnavailable = true;
+                return closeOpenMenu().then(function () { return false; });
+            }
+            found.click();
+            return waitFor(function () {
+                return isConversationItemUnread(row) ? null : true;
+            }, ACTION_TIMEOUT_MS).then(function (read) {
+                return closeOpenMenu().then(function () { return !!read; });
+            });
+        });
+    }
+
+    // Marks this unread row read by opening its conversation. Resolves to
+    // true once the row shows read.
+    function markRowReadByOpening(row) {
+        return openConversationRow(row, null).then(function (opened) {
+            if (!opened) return false;
+            return waitFor(function () {
+                return isConversationItemUnread(row) ? null : true;
+            }, ACTION_TIMEOUT_MS).then(function (read) { return !!read; });
+        });
+    }
+
+    // Marks this unread row read, through its menu if that works and else by
+    // opening it. Resolves to { read, opened }: whether the row shows read,
+    // and how many conversations were opened to get there (0 or 1). Nothing
+    // is opened while the user is typing.
+    function markRowRead(row) {
+        return markRowReadViaMenu(row).then(function (read) {
+            if (read) return { read: true, opened: 0 };
+            if (isUserBusy()) return { read: false, opened: 0 };
+            return markRowReadByOpening(row).then(function (read) {
+                return { read: read, opened: 1 };
+            });
+        });
+    }
+
+    // Puts the page back where it was before `opened` conversations were
+    // opened to mark them read. The conversation that was open is clicked
+    // again (its row found by address, then title); when none was open, each
+    // opening is undone with history.back(), one at a time, until the address
+    // is what it was. Resolves to true once the page is back.
+    function restoreOpenConversation(before, opened) {
+        if (!opened) return Promise.resolve(true);
+        if (location.pathname === before.path && (!before.row || isConversationOpen(before.row))) {
+            return Promise.resolve(true);
+        }
+        if (before.row) {
+            let row = findConversationRowByHref(before.href);
+            if (!row && before.title) {
+                const rows = findConversationRows(before.title);
+                if (rows.length === 1) row = rows[0];
+            }
+            if (!row && before.row.isConnected) row = before.row;
+            if (!row) return Promise.resolve(false);
+            return openConversationRow(row, null).then(function (back) { return !!back; });
+        }
+        return stepBackTo(before.path, opened);
+    }
+
+    function stepBackTo(path, steps) {
+        if (location.pathname === path) return Promise.resolve(true);
+        if (steps <= 0) return Promise.resolve(false);
+        const from = location.pathname;
+        history.back();
+        return waitFor(function () {
+            return location.pathname !== from ? true : null;
+        }, ACTION_TIMEOUT_MS).then(function (moved) {
+            return moved ? stepBackTo(path, steps - 1) : false;
+        });
+    }
+
+    // Why marking read must not run now ('elsewhere', 'offline', 'busy'), or
+    // null: driving the page while the session is on another computer or the
+    // computer is offline would do nothing useful, and opening conversations
+    // while the user types would take the message box from under them.
+    function markReadBlocker() {
+        if (localSessionYielded || detectOtherSession()) return 'elsewhere';
+        if (navigator.onLine === false) return 'offline';
+        if (isUserBusy()) return 'busy';
+        return null;
+    }
+
+    // Closes our notifications for this conversation, as reading it on the
+    // phone would.
+    function dismissConversationNotifications(title) {
+        if (!title) return;
+        closeMessageNotifications(function (entry) { return entry.title === title; }, true);
+    }
+
+    // Marks the one conversation with this title read, for the popover.
+    // Resolves to { ok, detail }, the detail being what the popover shows.
+    function markConversationReadQuietly(title) {
+        const rows = findConversationRows(title);
+        if (!rows.length) return Promise.resolve({ ok: false, detail: 'Conversation not found' });
+        if (rows.length > 1) {
+            return Promise.resolve({ ok: false, detail: 'More than one conversation is named "' + title + '"' });
+        }
+        const row = rows[0];
+        if (!isConversationItemUnread(row)) return Promise.resolve({ ok: true, detail: 'Already read' });
+        checkSessionState();
+        const blocker = markReadBlocker();
+        if (blocker) return Promise.resolve({ ok: false, detail: MARK_READ_BLOCKED_TEXT[blocker] });
+        const before = snapshotOpenConversation();
+        return markRowRead(row).then(function (result) {
+            return restoreOpenConversation(before, result.opened).then(function (restored) {
+                if (result.read) dismissConversationNotifications(title);
+                scheduleBadgeSync();
+                if (!result.read) return { ok: false, detail: 'Could not mark as read' };
+                if (!restored) return { ok: false, detail: 'Marked as read, but could not go back to the open conversation' };
+                return { ok: true, detail: 'Marked as read' };
+            });
+        });
+    }
+
+    // Marks every unread conversation in the sidebar read, for the popover:
+    // at most MARK_ALL_READ_LIMIT of them within MARK_ALL_READ_BUDGET_MS,
+    // one at a time, stopping early if the session moves to another
+    // computer, the computer goes offline or the user starts typing. The
+    // conversation that was open before is put back at the end whatever
+    // happened. Resolves to { ok, detail }, the detail saying how many were
+    // marked and, when it stopped early, why. One run at a time.
+    function markAllConversationsRead() {
+        if (markAllReadRunning) return Promise.resolve({ ok: false, detail: 'Already marking all read' });
+        markAllReadRunning = true;
+        checkSessionState();
+        const before = snapshotOpenConversation();
+        const deadline = Date.now() + MARK_ALL_READ_BUDGET_MS;
+        const handled = [];
+        let marked = 0;
+        let opened = 0;
+        let stopped = null;
+
+        function nextUnreadRow() {
+            const items = document.querySelectorAll('mws-conversation-list-item');
+            for (let i = 0; i < items.length; i++) {
+                if (handled.indexOf(items[i]) === -1 && isConversationItemUnread(items[i])) return items[i];
+            }
+            return null;
+        }
+
+        function step() {
+            if (handled.length >= MARK_ALL_READ_LIMIT) return Promise.resolve();
+            if (Date.now() >= deadline) { stopped = 'out of time'; return Promise.resolve(); }
+            const blocker = markReadBlocker();
+            if (blocker) { stopped = MARK_ALL_STOPPED_TEXT[blocker]; return Promise.resolve(); }
+            const row = nextUnreadRow();
+            if (!row) return Promise.resolve();
+            handled.push(row);
+            return markRowRead(row).then(function (result) {
+                opened += result.opened;
+                if (result.read) {
+                    marked++;
+                    dismissConversationNotifications(getConversationTitle(row));
+                }
+                return step();
+            });
+        }
+
+        function finish(restored) {
+            markAllReadRunning = false;
+            scheduleBadgeSync();
+            let detail;
+            if (stopped) detail = 'Marked ' + marked + ' read, then stopped: ' + stopped;
+            else if (!handled.length) detail = 'Nothing unread';
+            else detail = 'Marked ' + marked + ' read';
+            const failed = handled.length - marked;
+            if (failed > 0 && !stopped) detail += '; ' + failed + ' could not be marked';
+            if (!restored) detail += '; could not go back to the open conversation';
+            return { ok: !stopped && restored && failed === 0, detail: detail };
+        }
+
+        return step().then(function () {
+            return restoreOpenConversation(before, opened);
+        }).then(finish, function (err) {
+            console.warn('[gm] mark all read failed:', err);
+            stopped = 'something went wrong';
+            return restoreOpenConversation(before, opened).then(finish, function () { return finish(false); });
+        });
     }
 
     // --- Recent conversations for the tray popover ---
@@ -1300,20 +1598,31 @@
     }
 
     // Called from Rust when something is chosen in the popover: 'reply' (with
-    // text), 'read', 'open' (Rust has already shown the window), or
-    // 'use_here' (move the session here; title is empty). Reports
-    // the outcome back so the popover can say whether it worked.
+    // text), 'read', 'open' (Rust has already shown the window), 'mark_read'
+    // (without leaving the open conversation), 'mark_all_read' (title is
+    // empty), or 'use_here' (move the session here; title is empty). Reports
+    // the outcome back so the popover can say whether it worked, with a
+    // detail of what was done for the actions that have one.
     function handlePopoverAction(title, action, text) {
         let done;
         if (action === 'reply') done = replyToConversation(title, text);
         else if (action === 'read') done = markConversationRead(title);
         else if (action === 'open') done = openConversationByTitle(title).then(function (row) { return !!row; });
+        else if (action === 'mark_read') done = markConversationReadQuietly(title);
+        else if (action === 'mark_all_read') done = markAllConversationsRead();
         else if (action === 'use_here') done = Promise.resolve(useSessionHere());
         else done = Promise.resolve(false);
-        return done.then(function (ok) { return !!ok; }, function () { return false; }).then(function (ok) {
-            send('popover_action_done', { title: title, action: action, ok: ok });
+        return done.then(function (result) {
+            if (result && typeof result === 'object') return { ok: !!result.ok, detail: String(result.detail || '') };
+            return { ok: !!result, detail: '' };
+        }, function () {
+            return { ok: false, detail: '' };
+        }).then(function (result) {
+            const report = { title: title, action: action, ok: result.ok };
+            if (result.detail) report.detail = result.detail;
+            send('popover_action_done', report);
             syncRecentConversations();
-            return ok;
+            return result.ok;
         });
     }
 
@@ -1811,6 +2120,33 @@
     const ACTION_TIMEOUT_MS = 3000;
     // How long each way of sending gets before the next one is tried.
     const SEND_STEP_TIMEOUT_MS = 1500;
+    // Marking read from the popover: a sidebar row's options menu button, the
+    // items of the menu it opens, and the one item that may ever be clicked.
+    const ROW_MENU_BUTTON_SELECTORS = [
+        'button.menu-button',
+        '[data-e2e-conversation-menu-button]',
+        'button[aria-haspopup="menu"]'
+    ];
+    const MENU_ITEM_SELECTOR = '[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item';
+    const MARK_READ_ITEM_RE = /^mark as read$/i;
+    // How long the menu gets to open or close, and how long an open menu gets
+    // to finish rendering before it is taken to lack "Mark as read".
+    const MENU_STEP_TIMEOUT_MS = 1500;
+    const MENU_RENDER_GRACE_MS = 300;
+    // Mark all read handles at most this many conversations, within this time.
+    const MARK_ALL_READ_LIMIT = 20;
+    const MARK_ALL_READ_BUDGET_MS = 20000;
+    // What the popover is told when marking read cannot run, or had to stop.
+    const MARK_READ_BLOCKED_TEXT = {
+        elsewhere: 'Messages is open on another computer',
+        offline: 'Offline',
+        busy: 'Not while you are typing'
+    };
+    const MARK_ALL_STOPPED_TEXT = {
+        elsewhere: 'Messages is open on another computer',
+        offline: 'offline',
+        busy: 'you started typing'
+    };
     const SEARCH_BUTTON_SELECTORS = [
         'button[aria-label*="Search" i]',
         '[data-e2e-search-button]',
@@ -1844,6 +2180,11 @@
     const MAX_PHOTO_CHARS = 100000;
     // How long a new notification is exempt from read-conversation pruning.
     const PRUNE_GRACE_MS = 5000;
+    // Marking read from the popover: whether this page's row menus have been
+    // found to lack "Mark as read" (then conversations are opened instead),
+    // and whether a mark-all-read run is going.
+    let rowMenuMarkReadUnavailable = false;
+    let markAllReadRunning = false;
 
     // Timer-backed animation frames requested while hidden: frame id -> timer id.
     const backgroundFrameTimers = new Map();

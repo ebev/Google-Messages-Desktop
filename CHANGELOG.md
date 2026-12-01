@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Mark read and Mark all read from the tray popover:** every unread row in
+  the popover has a **✓ Mark read** button, and the footer a **Mark all read**
+  item (enabled while something listed is unread). Both are carried out by the
+  page script (`popover_action` `mark_read` / `mark_all_read` →
+  `handlePopoverAction` in `init_script.js`) without leaving the conversation
+  the page is showing: a row's own options menu ("⋮" → an item labelled
+  exactly "Mark as read") is used when Messages offers it; otherwise the
+  conversation is opened, which is what marks it read, and the conversation
+  that was open before is restored (its row is clicked again, or `history.back()`
+  undoes each opening when none was open). A conversation counts as marked only
+  once its sidebar row shows read, conversations that are not unread are never
+  touched, and the matching message notification is dismissed. **Mark all
+  read** handles at most 20 conversations within 20 s, one at a time, and stops
+  early while Messages is open on another computer, the computer is offline or
+  the user starts typing; it keeps running if the popover closes, and reports
+  what it did ("Marked 7 read", or "Marked 3 read, then stopped: offline") via
+  `popover_action_done`, which now carries an optional `detail`. The outcome of
+  a mark-all run is also written to the diagnostics ring (count and reason
+  only).
 - **Update check in Settings (check-only, with release-page link):** Settings
   now includes an **Updates** section showing the current version, a **Check
   for updates** button, status text ("You're up to date" or "Update available:

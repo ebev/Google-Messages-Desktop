@@ -2898,17 +2898,58 @@ fn get_popover_state(app: tauri::AppHandle) -> PopoverState {
     }
 }
 
+// The popover actions the page carries out (see handlePopoverAction in
+// init_script.js), as opposed to the ones Rust handles itself.
+const POPOVER_PAGE_ACTIONS: [&str; 5] = ["reply", "read", "mark_read", "mark_all_read", "use_here"];
+
+// Longest detail of an action's outcome passed on to the popover.
+const MAX_ACTION_DETAIL_CHARS: usize = 200;
+
+// The script that hands a popover action to the page, or None for an action
+// the page does not handle. "mark_read" acts on the titled conversation;
+// "mark_all_read" and "use_here" have no conversation, so their title is
+// empty.
+fn popover_page_action_script(title: &str, action: &str, text: &str) -> Option<String> {
+    if !POPOVER_PAGE_ACTIONS.contains(&action) {
+        return None;
+    }
+    let (Ok(title), Ok(action), Ok(text)) = (
+        serde_json::to_string(title),
+        serde_json::to_string(action),
+        serde_json::to_string(text),
+    ) else {
+        return None;
+    };
+    Some(format!(
+        "window.__gmPopoverAction && window.__gmPopoverAction({title}, {action}, {text});"
+    ))
+}
+
+// The script that tells the popover how an action went; the detail (what the
+// page did, e.g. "Marked 7 read") is null when the page gave none.
+fn popover_action_done_script(title: &str, action: &str, ok: bool, detail: Option<&str>) -> String {
+    let detail = detail.map(|detail| truncate_chars(detail, MAX_ACTION_DETAIL_CHARS));
+    let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
+    let action = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string());
+    let detail = serde_json::to_string(&detail).unwrap_or_else(|_| "null".to_string());
+    format!(
+        "window.__gmPopoverActionDone && window.__gmPopoverActionDone({title}, {action}, {ok}, {detail});"
+    )
+}
+
 // Something chosen in the popover: "reply" (with text), "read" or "open" a
-// conversation, or "use_here" to move the session from another computer to
-// this app, which the page carries out and reports on through
-// popover_action_done; "pause_notifications" (duration in text: "1h" or
-// "tomorrow") or "unpause"; or "show" the main window, open "settings", or
-// "quit". Returns false for an unknown action.
+// conversation, "mark_read" a conversation without leaving the open one, or
+// "mark_all_read" every unread conversation; or "use_here" to move the
+// session from another computer to this app. The page carries those out and
+// reports on them through popover_action_done. "pause_notifications"
+// (duration in text: "1h" or "tomorrow") or "unpause"; or "show" the main
+// window, open "settings", or "quit" are done here. Returns false for an
+// unknown action.
 #[tauri::command]
 fn popover_action(app: tauri::AppHandle, title: String, action: String, text: String) -> bool {
     ipc_log!("popover_action: {action}");
     match action.as_str() {
-        "reply" | "read" | "use_here" => {}
+        "reply" | "read" | "mark_read" | "mark_all_read" | "use_here" => {}
         "open" | "show" => {
             hide_popover_window(&app);
             show_main_window(&app);
@@ -2949,34 +2990,40 @@ fn popover_action(app: tauri::AppHandle, title: String, action: String, text: St
         }
         _ => return false,
     }
-    if let (Ok(title), Ok(action), Ok(text)) = (
-        serde_json::to_string(&title),
-        serde_json::to_string(&action),
-        serde_json::to_string(&text),
-    ) {
-        eval_in_main(
-            &app,
-            &format!(
-                "window.__gmPopoverAction && window.__gmPopoverAction({title}, {action}, {text});"
-            ),
-        );
+    if let Some(script) = popover_page_action_script(&title, &action, &text) {
+        eval_in_main(&app, &script);
     }
     true
 }
 
-// Called by the page when a popover action finishes; passes the outcome on.
+// Called by the page when a popover action finishes; passes the outcome on,
+// with the page's detail of what it did when there is one (the popover may
+// have been closed meanwhile, so the detail is logged too).
 #[tauri::command]
-fn popover_action_done(app: tauri::AppHandle, title: String, action: String, ok: bool) {
-    ipc_log!("popover_action_done: {action} ok={ok}");
-    if let (Ok(title), Ok(action)) = (
-        serde_json::to_string(&title),
-        serde_json::to_string(&action),
-    ) {
-        eval_in_popover(
-            &app,
-            &format!("window.__gmPopoverActionDone && window.__gmPopoverActionDone({title}, {action}, {ok});"),
-        );
+fn popover_action_done(
+    app: tauri::AppHandle,
+    title: String,
+    action: String,
+    ok: bool,
+    detail: Option<String>,
+) {
+    ipc_log!(
+        "popover_action_done: {action} ok={ok} {}",
+        detail.as_deref().unwrap_or("")
+    );
+    // Mark-all-read runs on after the popover closes; its outcome (a count
+    // and a reason, never a conversation name) goes in the diagnostics ring
+    // so it can be checked later.
+    if action == "mark_all_read" {
+        record_diagnostic_line(&format!(
+            "mark_all_read: ok={ok} {}",
+            detail.as_deref().unwrap_or("")
+        ));
     }
+    eval_in_popover(
+        &app,
+        &popover_action_done_script(&title, &action, ok, detail.as_deref()),
+    );
 }
 
 // Called by the popover page with the height of its content (logical
@@ -4394,6 +4441,73 @@ mod tests {
         assert_eq!(resolve_connection_state(true, "phone"), "elsewhere");
         assert_eq!(resolve_connection_state(true, "signed-out"), "signed-out");
         assert_eq!(resolve_connection_state(true, ""), "");
+    }
+
+    // Actions the page carries out are handed to it with the conversation
+    // title; "mark_all_read" has no conversation, so its title is empty.
+    #[test]
+    fn popover_mark_read_is_handed_to_the_page_with_its_title() {
+        let script = popover_page_action_script("Al \"ice\"", "mark_read", "")
+            .expect("mark_read is a page action");
+        assert_eq!(
+            script,
+            "window.__gmPopoverAction && window.__gmPopoverAction(\"Al \\\"ice\\\"\", \"mark_read\", \"\");"
+        );
+    }
+
+    #[test]
+    fn popover_mark_all_read_is_handed_to_the_page_without_a_title() {
+        assert_eq!(
+            popover_page_action_script("", "mark_all_read", "").as_deref(),
+            Some("window.__gmPopoverAction && window.__gmPopoverAction(\"\", \"mark_all_read\", \"\");")
+        );
+        // The popover sends no title; one would be ignored by the page, but
+        // the script must not be built differently because of it.
+        assert!(popover_page_action_script("Alice", "mark_all_read", "").is_some());
+    }
+
+    #[test]
+    fn popover_page_actions_are_exactly_the_ones_the_page_handles() {
+        for action in ["reply", "read", "mark_read", "mark_all_read", "use_here"] {
+            assert!(
+                popover_page_action_script("x", action, "").is_some(),
+                "{action}"
+            );
+        }
+        for action in [
+            "open",
+            "show",
+            "settings",
+            "quit",
+            "pause_notifications",
+            "unpause",
+            "",
+            "delete",
+        ] {
+            assert!(
+                popover_page_action_script("x", action, "").is_none(),
+                "{action}"
+            );
+        }
+    }
+
+    // The page's report of an action carries an optional detail ("Marked 7
+    // read"), passed on to the popover as a string or null, cut to a sane
+    // length.
+    #[test]
+    fn popover_action_done_passes_the_detail_on() {
+        assert_eq!(
+            popover_action_done_script("Bob", "mark_read", true, Some("Marked as read")),
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"mark_read\", true, \"Marked as read\");"
+        );
+        assert_eq!(
+            popover_action_done_script("Bob", "reply", false, None),
+            "window.__gmPopoverActionDone && window.__gmPopoverActionDone(\"Bob\", \"reply\", false, null);"
+        );
+        let long = "x".repeat(MAX_ACTION_DETAIL_CHARS + 50);
+        let script = popover_action_done_script("", "mark_all_read", true, Some(&long));
+        assert!(script.contains(&"x".repeat(MAX_ACTION_DETAIL_CHARS)));
+        assert!(!script.contains(&"x".repeat(MAX_ACTION_DETAIL_CHARS + 1)));
     }
 
     #[test]

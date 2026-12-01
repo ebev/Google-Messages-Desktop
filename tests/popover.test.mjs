@@ -378,3 +378,104 @@ test('__gmPopoverPausedUntil updates the footer pause state live', async (t) => 
     p.window.__gmPopoverPausedUntil(null);
     assert.equal(label(), 'Pause notifications');
 });
+
+
+// --- Mark read / Mark all read ---
+
+function markReadButton(card) {
+    return card.querySelector('.conv-head button.mark-read');
+}
+
+test('unread rows get a "Mark read" button; read rows do not', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Alice', snippet: 'lunch?', time: '2 min', unread: true, canReply: true },
+            { title: 'Bob', snippet: 'yo', time: 'Mon', unread: true, canReply: true },
+            { title: 'Carol', snippet: 'You: ok', time: 'Sun', unread: false, canReply: true },
+        ],
+    });
+    t.after(p.close);
+    const cards = p.cards();
+    assert.equal(markReadButton(cards[0]).textContent, '✓ Mark read');
+    assert.equal(markReadButton(cards[1]).textContent, '✓ Mark read');
+    assert.equal(markReadButton(cards[2]), null, 'Carol is already read');
+
+    // Marking Bob read from his row does not select his row.
+    markReadButton(cards[1]).click();
+    assert.deepEqual(p.sent('popover_action').at(-1), { title: 'Bob', action: 'mark_read', text: '' });
+    assert.ok(p.cards()[0].classList.contains('selected'), 'Alice stays selected');
+    assert.equal(statusText(p), 'Marking Bob as read…');
+    assert.ok(markReadButton(p.cards()[0]).disabled, 'one at a time');
+
+    p.window.__gmPopoverActionDone('Bob', 'mark_read', true, 'Marked as read');
+    assert.equal(statusText(p), 'Marked as read');
+    assert.equal(p.document.getElementById('status').className, 'ok');
+    assert.ok(!markReadButton(p.cards()[0]).disabled);
+});
+
+test('a failed "Mark read" shows the page\'s reason', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    markReadButton(p.cards()[0]).click();
+    p.window.__gmPopoverActionDone('Alice', 'mark_read', false, 'Not while you are typing');
+    assert.equal(statusText(p), 'Not while you are typing');
+    assert.equal(p.document.getElementById('status').className, 'err');
+});
+
+test('"Mark read" is not offered while the session is elsewhere or the name is shared', async (t) => {
+    const p = await loadPopover({
+        connection: 'elsewhere',
+        conversations: [{ title: 'Alice', snippet: 'hi', time: '', unread: true, canReply: true }],
+    });
+    t.after(p.close);
+    assert.ok(markReadButton(p.cards()[0]).disabled, 'disabled while Messages is on another computer');
+    p.window.__gmPopoverConnection('connected');
+    assert.ok(!markReadButton(p.cards()[0]).disabled);
+    p.window.__gmPopoverUpdate([{ title: 'Sam', snippet: 'hey', time: '', unread: true, canReply: false }]);
+    assert.equal(markReadButton(p.cards()[0]), null, 'no button when the title could pick the wrong conversation');
+});
+
+test('"Mark all read" in the footer asks the page and shows what it did', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    const btn = p.document.getElementById('markAllBtn');
+    assert.ok(!btn.disabled, 'enabled while something is unread');
+    btn.click();
+    assert.deepEqual(p.sent('popover_action').at(-1), { title: '', action: 'mark_all_read', text: '' });
+    assert.equal(statusText(p), 'Marking all read…');
+    assert.ok(btn.disabled, 'not twice at once');
+    btn.click();
+    assert.equal(p.sent('popover_action').filter((a) => a.action === 'mark_all_read').length, 1);
+
+    p.window.__gmPopoverActionDone('', 'mark_all_read', true, 'Marked 2 read');
+    assert.equal(statusText(p), 'Marked 2 read');
+    assert.equal(p.document.getElementById('status').className, 'ok');
+});
+
+test('a stopped "Mark all read" says how far it got', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    p.document.getElementById('markAllBtn').click();
+    p.window.__gmPopoverActionDone('', 'mark_all_read', false, 'Marked 1 read, then stopped: offline');
+    assert.equal(statusText(p), 'Marked 1 read, then stopped: offline');
+    assert.equal(p.document.getElementById('status').className, 'err');
+    assert.ok(!p.document.getElementById('markAllBtn').disabled, 'can try again');
+});
+
+test('"Mark all read" is disabled when nothing listed is unread, or the session is elsewhere', async (t) => {
+    const p = await loadPopover({ conversations: [CONVERSATIONS[1]] });
+    t.after(p.close);
+    assert.ok(p.document.getElementById('markAllBtn').disabled);
+    p.window.__gmPopoverUpdate(CONVERSATIONS);
+    assert.ok(!p.document.getElementById('markAllBtn').disabled);
+    p.window.__gmPopoverConnection('elsewhere');
+    assert.ok(p.document.getElementById('markAllBtn').disabled);
+});
+
+test('the old "Mark as read" outcome still shows without a detail', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    [...p.document.querySelectorAll('.reply-actions button')].find((b) => b.textContent === 'Mark as read').click();
+    p.window.__gmPopoverActionDone('Alice', 'read', true);
+    assert.equal(statusText(p), 'Marked as read');
+});

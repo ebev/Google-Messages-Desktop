@@ -246,6 +246,20 @@
         font-size: var(--small);
       }
 
+      /* "✓ Mark read" in an unread row's head: quiet until the row is pointed
+         at or selected. */
+      .conv-head .mark-read {
+        flex-shrink: 0;
+        height: 20px;
+        padding: 0 6px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+
+      .conv:hover .mark-read, .conv.selected .mark-read, .mark-read:focus-visible {
+        color: var(--fg);
+      }
+
       .snippet {
         margin-top: 1px;
         overflow: hidden;
@@ -406,6 +420,10 @@
       .menu-item svg {
         width: 16px;
         height: 16px;
+      }
+
+      .menu-item:disabled {
+        opacity: 0.5;
       }
 
       .pause-control {
@@ -886,12 +904,38 @@
         return panel;
       }
 
+      // The "✓ Mark read" in an unread row's head. Marks that conversation
+      // read in the page without opening it there (or, where Messages has
+      // no such menu item, by opening it and coming back), and without
+      // changing which row is selected here.
+      function buildMarkReadButton(conv) {
+        const btn = element('button', 'btn mark-read', '✓ Mark read');
+        btn.type = 'button';
+        btn.title = 'Mark "' + conv.title + '" as read';
+        btn.disabled = connection === 'elsewhere' || !!pending || markingAll;
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          runActionFor(conv, 'mark_read', '');
+        });
+        btn.addEventListener('dblclick', function (e) { e.stopPropagation(); });
+        return btn;
+      }
+
+      // The footer's "Mark all read": usable while something listed is
+      // unread and the page can be driven.
+      function renderMarkAll() {
+        if (!els.markAll) return;
+        const anyUnread = conversations.some(function (conv) { return conv.unread; });
+        els.markAll.disabled = !anyUnread || connection === 'elsewhere' || markingAll;
+      }
+
       function render() {
         const hadFocus = !!els.input && document.activeElement === els.input;
         els.list.textContent = '';
         els.input = null;
         renderStatus();
         renderPause();
+        renderMarkAll();
         if (!conversations.length) {
           els.list.appendChild(buildEmptyState());
           reportHeight();
@@ -907,6 +951,7 @@
           const head = element('div', 'conv-head');
           head.appendChild(element('span', 'dot'));
           head.appendChild(element('span', 'name', conv.title));
+          if (conv.unread && conv.canReply) head.appendChild(buildMarkReadButton(conv));
           if (conv.time) head.appendChild(element('span', 'time', conv.time));
           body.appendChild(head);
           body.appendChild(element('div', 'snippet', conv.snippet));
@@ -968,14 +1013,24 @@
       // Asks Rust to have the page carry out an action on the selected
       // conversation; the outcome arrives in __gmPopoverActionDone.
       function runAction(action, text) {
-        const conv = selectedConversation();
+        runActionFor(selectedConversation(), action, text);
+      }
+
+      function pendingStatus(conv, action) {
+        if (action === 'reply') return 'Sending to ' + conv.title + '…';
+        if (action === 'mark_read') return 'Marking ' + conv.title + ' as read…';
+        return 'Marking as read…';
+      }
+
+      // Asks Rust to have the page carry out an action on this conversation.
+      function runActionFor(conv, action, text) {
         if (!conv || pending) return;
         if (action === 'open') {
           invoke('popover_action', { title: conv.title, action: 'open', text: '' }).catch(function () {});
           return;
         }
         pending = { title: conv.title, action: action, text: text };
-        setStatus(action === 'reply' ? 'Sending to ' + conv.title + '…' : 'Marking as read…', '');
+        setStatus(pendingStatus(conv, action), '');
         render();
         pendingTimer = setTimeout(function () {
           finishAction(false, 'No response from Messages. Open it to check.');
@@ -1021,6 +1076,33 @@
         moveTimer = null;
         if (ok) setStatus('', '');
         else setStatus('Couldn’t move Messages here. Open it to switch.', 'err');
+      }
+
+      // Has the page mark every unread conversation read (bounded there: at
+      // most 20 within 20 s, stopping if the session moves, the computer goes
+      // offline or the user starts typing, and going back to the open
+      // conversation). The page says what it did; this keeps running if the
+      // popover closes meanwhile.
+      function markAllRead() {
+        if (markingAll) return;
+        markingAll = true;
+        setStatus('Marking all read…', '');
+        render();
+        markAllTimer = setTimeout(function () {
+          finishMarkAll(false, 'No response from Messages. Open it to check.');
+        }, MARK_ALL_TIMEOUT_MS);
+        invoke('popover_action', { title: '', action: 'mark_all_read', text: '' }).catch(function () {
+          finishMarkAll(false, 'Could not reach Messages.');
+        });
+      }
+
+      function finishMarkAll(ok, message) {
+        if (!markingAll) return;
+        markingAll = false;
+        if (markAllTimer) clearTimeout(markAllTimer);
+        markAllTimer = null;
+        setStatus(message, ok ? 'ok' : 'err');
+        render();
       }
 
       function refresh() {
@@ -1091,20 +1173,28 @@
 
       window.__gmPopoverShown = function () {
         pauseMenuOpen = false;
-        if (!pending && !movingHere) setStatus('', '');
+        if (!pending && !movingHere && !markingAll) setStatus('', '');
         refresh().then(focusReply);
       };
 
-      window.__gmPopoverActionDone = function (title, action, ok) {
+      // `detail` is what the page did, for the actions that say ("Marked 7
+      // read"); undefined for the others.
+      window.__gmPopoverActionDone = function (title, action, ok, detail) {
         if (action === 'use_here') {
           // On success, wait for the page to report it is connected.
           if (!ok) finishMove(false);
+          return;
+        }
+        if (action === 'mark_all_read') {
+          finishMarkAll(!!ok, detail || (ok ? 'Marked all read' : 'Could not mark all read.'));
           return;
         }
         if (!pending || pending.title !== title || pending.action !== action) return;
         let message;
         if (action === 'reply') {
           message = ok ? 'Sent to ' + title : 'Not sent. Check Messages for your reply.';
+        } else if (action === 'mark_read') {
+          message = detail || (ok ? 'Marked as read' : 'Could not mark as read.');
         } else {
           message = ok ? 'Marked as read' : 'Could not open the conversation.';
         }
@@ -1119,10 +1209,12 @@
         els.pauseBtn = document.getElementById('pauseBtn');
         els.pauseLabel = els.pauseBtn.querySelector('.label');
         els.pauseChoices = document.getElementById('pauseChoices');
+        els.markAll = document.getElementById('markAllBtn');
         // A menu bar panel shows the connection by its title, with the
         // footer as menu items; the Windows flyout keeps it in the footer.
         if (LOOK === 'mac') document.querySelector('header').appendChild(els.statusBar);
         els.useHere.addEventListener('click', useHere);
+        els.markAll.addEventListener('click', markAllRead);
         els.pauseBtn.addEventListener('click', handlePauseClick);
         els.pauseChoices.querySelectorAll('button[data-duration]').forEach(function (btn) {
           btn.addEventListener('click', function () {
@@ -1148,6 +1240,9 @@
       // Keep in step with the page script's ACTION_TIMEOUT_MS budget: opening,
       // typing and the send attempts together take well under this.
       const ACTION_TIMEOUT_MS = 15000;
+      // Mark all read: the page's MARK_ALL_READ_BUDGET_MS (20 s), plus the
+      // last conversation's and the way back's own timeouts.
+      const MARK_ALL_TIMEOUT_MS = 30000;
       // What the status bar says for each connection state the page reports.
       const CONNECTION_LABELS = {
         connected: 'Connected',
@@ -1187,6 +1282,9 @@
       // Waiting for "Use here" to take effect.
       let movingHere = false;
       let moveTimer = null;
+      // Waiting for the page's "Mark all read" to report.
+      let markingAll = false;
+      let markAllTimer = null;
       // An action's outcome shown in place of the connection state.
       let statusText = '';
       let statusKind = '';
@@ -1225,6 +1323,12 @@
         <button id="useHere" class="btn" type="button" title="Move Messages from your other computer to this one" hidden>Use here</button>
       </div>
       <div class="footer-actions">
+        <button id="markAllBtn" class="menu-item" type="button" title="Mark all read" aria-label="Mark all conversations as read" disabled>
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M18 7l-1.41-1.41-6.34 6.34 1.41 1.41L18 7zm4.24-1.41L11.66 16.17 7.48 12l-1.41 1.41L11.66 19l12-12-1.42-1.41zM.41 13.41L6 19l1.41-1.41L1.83 12 .41 13.41z" />
+          </svg>
+          <span class="label">Mark all read</span><span class="shortcut"></span>
+        </button>
         <button id="openApp" class="menu-item" type="button" title="Open Messages" aria-label="Open Messages">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z" />

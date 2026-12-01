@@ -1,5 +1,68 @@
 # TODO
 
+## v2.0 — Mark read / Mark all read from the tray popover
+
+- [x] **Research (what Messages for web offers):** there is no read API. Each
+  sidebar row (`mws-conversation-list-item`) has an options menu button
+  (`button.menu-button`) whose menu (`[role="menuitem"]` / `.mat-mdc-menu-item`
+  in a CDK overlay) offers Archive, Delete, Block and a read-state toggle.
+  Two projects that automate the live page disagree on the toggle:
+  [google-messages-hax](https://github.com/kevmoo/google-messages-hax) drives
+  `button.menu-button` → an item whose text is exactly `Mark as read` /
+  `Mark as unread` (its `doctor` command audits `mws-conversation-list-item
+  button.menu-button` as a zero-click required selector), while
+  [KaSH](https://github.com/KodeinKoders/KaSH)'s Messages plugin says the menu
+  only has "Mark as unread" and marks read **by opening** the conversation,
+  then `history.back()` — which it verified returns within the same document.
+  No keyboard shortcut exists (Messages for web has none). The attribute that
+  tells read state is `data-e2e-is-unread` on the row's `<a>`, which this app
+  already reads. This environment has no paired phone, so neither claim could
+  be checked against the live page here; see the device checks below.
+- [x] **Mechanism chosen (menu first, open-and-restore fallback):**
+  `markRowRead` in `init_script.js` opens the row's menu and clicks only an
+  item labelled exactly "Mark as read" (icon text excluded), waits for the row
+  to show read, and closes the menu again (Escape, then the overlay backdrop).
+  If the menu opens without that item, that is remembered for the page
+  (`rowMenuMarkReadUnavailable`) and the row is opened instead — the path the
+  notification "Mark as read" has always used — then the conversation that was
+  open before is restored by clicking its row again (found by address, then
+  title), or with one `history.back()` per opening when none was open. A
+  conversation counts as marked only once its row shows read; a row that is
+  not unread is never touched; nothing is opened while `isUserBusy()`.
+- [x] **Bounds and aborts:** `MARK_ALL_READ_LIMIT = 20`,
+  `MARK_ALL_READ_BUDGET_MS = 20000`; before each conversation the run stops on
+  takeover (`localSessionYielded` / the "Use here" banner), `navigator.onLine
+  === false`, or `isUserBusy()`, restores the open conversation, and reports
+  `Marked N read, then stopped: <reason>`. One run at a time. The popover waits
+  up to 30 s (`MARK_ALL_TIMEOUT_MS`) for the report; the run itself continues
+  if the popover closes, and its outcome goes to the diagnostics ring.
+- [ ] **Limits to keep in mind:**
+  - The menu item is matched by its English label; on a non-English UI the
+    open-and-restore path is used every time.
+  - Opening a conversation marks it read only if Messages treats the hidden
+    window as reading it (the notification "Mark as read" relies on the same;
+    confirm on each OS).
+  - If the conversation that was open gets a new message while mark-all runs,
+    restoring it marks that message read too (Messages would have, with the
+    conversation open).
+  - Only rows the sidebar has rendered are seen; conversations further down a
+    long list are not marked.
+  - `button.menu-button` is a class name, not a `data-e2e-*` attribute; if
+    Google renames it the menu path silently falls back to opening.
+- [ ] **Device checks:**
+  - Popover rows show **✓ Mark read** only when unread (and not for a title
+    shared by two conversations); the footer **Mark all read** is disabled with
+    nothing unread.
+  - Clicking **✓ Mark read** marks the conversation read in Messages (row
+    flips, badge drops) and dismisses that conversation's notification; the
+    page is still on the conversation it was showing. Note in the diagnostics
+    whether the menu path or the opening path was used (`mark_all_read:` line;
+    `rowMenuMarkReadUnavailable` in a dev console).
+  - **Mark all read** reports "Marked N read" and the page returns to the same
+    conversation (and to the bare list when none was open).
+  - With Messages taken over by another computer, both actions refuse
+    ("Messages is open on another computer") and touch nothing.
+
 ## v2.0 — Update check (check-only; release-page link)
 
 - [x] **Check-only implementation:** queries

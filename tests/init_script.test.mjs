@@ -1117,3 +1117,293 @@ test('the drag cursor listener never cancels or stops the drag', (t) => {
     // Reached the page's own listener, so propagation was not stopped.
     assert.notEqual(pageSaw, null);
 });
+
+
+// --- Mark read from the tray popover ---
+// Messages marks a conversation read when it is opened; its sidebar rows also
+// have an options menu ("⋮"), which on some builds offers "Mark as read". The
+// script tries that menu first, since it leaves the open conversation alone,
+// and otherwise opens the conversation and goes back to the one that was open.
+
+// Gives each sidebar row the options menu, as Messages renders it: a
+// `button.menu-button` in the row that opens a menu of `role="menuitem"`
+// buttons in an overlay. "Mark as read" flips the row's unread attribute (and
+// is only offered when `markReadItem` is true, as on builds that have it);
+// "Delete" removes the row, so a wrong click would show up in the assertions.
+// Escape closes the menu. Returns the ids of the rows whose menu was opened.
+function addRowMenus(page, { markReadItem = true, onMarkRead = null } = {}) {
+    const { document } = page;
+    const opened = [];
+    for (const row of document.querySelectorAll('mws-conversation-list-item')) {
+        const btn = document.createElement('button');
+        btn.className = 'menu-button';
+        btn.setAttribute('aria-label', 'Conversation options');
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            opened.push(row.id);
+            const overlay = document.createElement('div');
+            overlay.className = 'cdk-overlay-container';
+            overlay.innerHTML = '<div role="menu">' +
+                '<button role="menuitem">Archive</button>' +
+                (markReadItem
+                    ? '<button role="menuitem"> Mark as read </button>'
+                    : '<button role="menuitem">Mark as unread</button>') +
+                '<button role="menuitem">Delete</button></div>';
+            document.body.appendChild(overlay);
+            const close = () => overlay.remove();
+            overlay.querySelectorAll('[role="menuitem"]').forEach((item) => {
+                item.addEventListener('click', () => {
+                    const label = item.textContent.trim();
+                    if (label === 'Mark as read') {
+                        setUnread(page.window, row.id, false);
+                        if (onMarkRead) onMarkRead(row.id);
+                    }
+                    if (label === 'Delete') row.remove();
+                    close();
+                });
+            });
+            document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') close(); }, { once: true });
+        });
+        row.appendChild(btn);
+    }
+    return { opened };
+}
+
+// Gives each row Messages' link, so that opening one changes the address (the
+// way the page does, with pushState) and going back in history re-selects the
+// row for that address, or none for the bare list. Opening a row marks it read.
+function addConversationLinks(page) {
+    const { document, window } = page;
+    const rows = [...document.querySelectorAll('mws-conversation-list-item')];
+    const opens = [];
+    const select = (path) => {
+        for (const row of rows) {
+            const link = row.querySelector('a');
+            row.classList.toggle('selected', link.getAttribute('href') === path);
+        }
+    };
+    for (const row of rows) {
+        const link = document.createElement('a');
+        link.href = '/web/conversations/' + row.id;
+        link.textContent = 'open';
+        link.addEventListener('click', (e) => {
+            e.preventDefault();
+            opens.push(row.id);
+            window.history.pushState(null, '', link.getAttribute('href'));
+            select(link.getAttribute('href'));
+            setUnread(window, row.id, false);
+        });
+        row.appendChild(link);
+    }
+    window.addEventListener('popstate', () => select(window.location.pathname));
+    return { opens };
+}
+
+// Rows without links: clicking one selects it, which is how the page shows it
+// open, and marks it read.
+function addOpenMarksRead(page) {
+    const opens = [];
+    for (const row of page.document.querySelectorAll('mws-conversation-list-item')) {
+        row.addEventListener('click', () => {
+            opens.push(row.id);
+            setUnread(page.window, row.id, false);
+        });
+    }
+    return { opens };
+}
+
+function selectedId(page) {
+    const row = page.document.querySelector('mws-conversation-list-item.selected');
+    return row ? row.id : null;
+}
+
+test('the popover marks one conversation read through the row menu, leaving the open conversation alone', async (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    addConversationUi(page);
+    const menus = addRowMenus(page);
+    click(page.window, page.document.getElementById('alice'));
+    new page.window.Notification('Bob', { body: 'yo' });
+
+    const ok = await page.window.__gmPopoverAction('Bob', 'mark_read', '');
+    assert.equal(ok, true);
+    assert.deepEqual(menus.opened, ['bob'], 'only Bob\'s menu was opened');
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(selectedId(page), 'alice', 'the open conversation did not change');
+    assert.equal(page.document.getElementById('carol') !== null, true, 'no row was deleted');
+    assert.equal(page.document.querySelector('[role="menu"]'), null, 'the menu is closed');
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read' });
+    assert.deepEqual(last(page, 'close_native_notification'), { id: 'gm-conv-Bob' }, 'its notification is dismissed');
+});
+
+test('when the row menu has no "Mark as read", the conversation is opened and the previous one restored', async (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    addConversationUi(page);
+    const opened = addOpenMarksRead(page);
+    const menus = addRowMenus(page, { markReadItem: false });
+    click(page.window, page.document.getElementById('alice'));
+    opened.opens.length = 0;
+
+    const ok = await page.window.__gmPopoverAction('Bob', 'mark_read', '');
+    assert.equal(ok, true);
+    assert.deepEqual(menus.opened, ['bob']);
+    assert.equal(page.document.querySelector('[role="menu"]'), null, 'the useless menu was closed');
+    assert.deepEqual(opened.opens, ['bob', 'alice'], 'Bob was opened, then Alice again');
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(selectedId(page), 'alice');
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read' });
+});
+
+test('a conversation that is already read is left alone', async (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    addConversationUi(page);
+    const opened = addOpenMarksRead(page);
+    const menus = addRowMenus(page);
+    const ok = await page.window.__gmPopoverAction('Alice', 'mark_read', '');
+    assert.equal(ok, true);
+    assert.deepEqual(menus.opened, []);
+    assert.deepEqual(opened.opens, []);
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'mark_read', ok: true, detail: 'Already read' });
+});
+
+test('mark read refuses a title shared by two conversations, and an unknown one', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'carol'] });
+    t.after(page.close);
+    page.document.querySelector('#carol [data-e2e-conversation-name]').textContent = 'Alice';
+    page.document.querySelector('#carol mws-conversation-snippet').textContent = 'hi';
+    addConversationUi(page);
+    const menus = addRowMenus(page);
+    assert.equal(await page.window.__gmPopoverAction('Alice', 'mark_read', ''), false);
+    assert.deepEqual(menus.opened, []);
+    assert.equal(selectedId(page), null);
+    assert.match(last(page, 'popover_action_done').detail, /More than one conversation/);
+    assert.equal(await page.window.__gmPopoverAction('Nobody', 'mark_read', ''), false);
+    assert.equal(last(page, 'popover_action_done').detail, 'Conversation not found');
+});
+
+test('mark all read marks only the unread rows, through their menus, and says how many', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    addConversationUi(page);
+    const opened = addOpenMarksRead(page);
+    const menus = addRowMenus(page);
+    new page.window.Notification('Alice', { body: 'hello' });
+
+    const ok = await page.window.__gmPopoverAction('', 'mark_all_read', '');
+    assert.equal(ok, true);
+    assert.deepEqual(menus.opened, ['alice', 'bob'], 'Carol (read) was not touched');
+    assert.deepEqual(opened.opens, [], 'nothing was opened');
+    assert.equal(selectedId(page), null);
+    assert.equal(page.document.getElementById('alice').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.deepEqual(last(page, 'popover_action_done'), { title: '', action: 'mark_all_read', ok: true, detail: 'Marked 2 read' });
+    assert.ok(page.sent('close_native_notification').some((c) => c.args.id === 'gm-conv-Alice'));
+});
+
+test('mark all read with nothing unread does nothing and says so', async (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    const menus = addRowMenus(page);
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), true);
+    assert.deepEqual(menus.opened, []);
+    assert.equal(last(page, 'popover_action_done').detail, 'Nothing unread');
+});
+
+test('mark all read by opening goes back to the conversation that was open', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    addConversationUi(page);
+    const opened = addOpenMarksRead(page);
+    addRowMenus(page, { markReadItem: false });
+    click(page.window, page.document.getElementById('carol'));
+    opened.opens.length = 0;
+
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), true);
+    assert.deepEqual(opened.opens, ['alice', 'bob', 'carol']);
+    assert.equal(selectedId(page), 'carol');
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 2 read');
+});
+
+test('mark all read by opening goes back to the bare list when no conversation was open', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    const links = addConversationLinks(page);
+    // A page without the row menu at all.
+    assert.equal(page.window.location.pathname, '/web/conversations');
+
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), true);
+    assert.deepEqual(links.opens, ['alice', 'bob']);
+    assert.equal(page.window.location.pathname, '/web/conversations', 'back where it started');
+    assert.equal(selectedId(page), null);
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 2 read');
+});
+
+test('mark all read stops before touching anything while Messages is open on another computer', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    const menus = addRowMenus(page);
+    addUseHereBanner(page.document);
+    page.sync();
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), false);
+    assert.deepEqual(menus.opened, []);
+    assert.deepEqual(last(page, 'popover_action_done'),
+        { title: '', action: 'mark_all_read', ok: false, detail: 'Marked 0 read, then stopped: Messages is open on another computer' });
+});
+
+test('mark all read stops when the computer is offline', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    const menus = addRowMenus(page);
+    Object.defineProperty(page.window.navigator, 'onLine', { value: false, configurable: true });
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), false);
+    assert.deepEqual(menus.opened, []);
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 0 read, then stopped: offline');
+});
+
+test('mark all read stops as soon as the user starts typing, keeping the count so far', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    const ui = addConversationUi(page);
+    const menus = addRowMenus(page, { onMarkRead() { ui.box.value = 'typing a repl'; } });
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), false);
+    assert.deepEqual(menus.opened, ['alice'], 'Bob was left for later');
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'true');
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 1 read, then stopped: you started typing');
+});
+
+test('mark all read stops when its time runs out, saying how many it marked', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    const menus = addRowMenus(page, { onMarkRead() { page.advanceClock(21000); } });
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), false);
+    assert.deepEqual(menus.opened, ['alice']);
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 1 read, then stopped: out of time');
+});
+
+test('mark all read handles at most 20 conversations in one go', async (t) => {
+    const page = loadPage({ title: '(25) Messages' });
+    t.after(page.close);
+    const list = page.document.querySelector('mws-conversations-list');
+    for (let i = 0; i < 22; i++) {
+        list.insertAdjacentHTML('beforeend',
+            `<mws-conversation-list-item id="extra${i}" data-e2e-is-unread="true">` +
+            `<span data-e2e-conversation-name>Extra ${i}</span><mws-conversation-snippet>hi</mws-conversation-snippet></mws-conversation-list-item>`);
+    }
+    const menus = addRowMenus(page);
+    assert.equal(await page.window.__gmPopoverAction('', 'mark_all_read', ''), true);
+    assert.equal(menus.opened.length, 20);
+    assert.equal(last(page, 'popover_action_done').detail, 'Marked 20 read');
+});
+
+test('a second mark all read while one is running is refused', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'bob'] });
+    t.after(page.close);
+    addRowMenus(page);
+    const first = page.window.__gmPopoverAction('', 'mark_all_read', '');
+    const second = await page.window.__gmPopoverAction('', 'mark_all_read', '');
+    assert.equal(second, false);
+    assert.equal(last(page, 'popover_action_done').detail, 'Already marking all read');
+    assert.equal(await first, true);
+});

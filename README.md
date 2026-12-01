@@ -18,7 +18,11 @@ native-feeling, and complete as a desktop citizen.
 - System tray popover — clicking or right-clicking the tray icon opens a
   recent-messages panel (unread conversations, an inline reply box per
   conversation that sends on Enter, the quick-action emoji, Mark as read,
-  and Settings/Quit in the footer; native popover look on macOS, tray
+  a **✓ Mark read** on each unread row and **Mark all read** in the footer
+  (both leave the page on the conversation it was showing; Mark all read is
+  bounded to 20 conversations / 20 s and stops if the session moves to
+  another computer, the computer goes offline or you start typing), and
+  Settings/Quit in the footer; native popover look on macOS, tray
   flyout on Windows). The **Recent messages from the tray** setting
   switches back to the old show/hide click and right-click menu; Linux
   trays don't report clicks and keep the attached menu
