@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, cpSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -255,12 +255,14 @@ test('NSIS template upgrades newer versions in place without uninstall and block
     const end = template.indexOf('Function PageReinstallUpdateSelection', start);
     assert.ok(start >= 0 && end > start, 'pinned template contains Tauri PageReinstall implementation');
     const page = template.slice(start, end);
-    assert.match(page, /; BEGIN GOOGLE MESSAGES: default in-place upgrade/);
-    assert.match(page, /\$R0 = 1/);
-    assert.match(page, /Abort/);
+    assert.match(page, /; BEGIN GOOGLE MESSAGES: default in-place upgrade; preserve WiX migration\./);
+    assert.match(page, /\$R0 = 1[\s\S]*?\$WixMode = 0[\s\S]*?Abort/);
     assert.match(page, /ALLOWDOWNGRADES/);
     assert.match(page, /StrCpy \$R2 "\$\(addOrReinstall\)"/,
         'same-version reinstall still uses Tauri maintenance page');
+    assert.match(template, /Derived from tauri-apps\/tauri tauri-v2\.11\.2/);
+    assert.ok(existsSync(join(ROOT, 'src-tauri/windows/nsis/LICENSE_MIT')),
+        'pinned Tauri template retains its MIT license notice');
 });
 
 test('semantic-release config and GitHub Actions workflows enforce branch, gate, tag, and snapshot rules', () => {

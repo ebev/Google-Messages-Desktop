@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Windows NSIS upgrades now replace the installed app in place by default.**
+  Running a newer installer over an existing install skips the
+  “Uninstall before installing” choice, keeps the same install location, and
+  leaves per-user app/WebView data in place. Same-version maintenance behavior
+  is unchanged; downgrades remain disabled. The custom 975-line template is
+  pinned to Tauri `tauri-v2.11.2` and must be re-audited when the Tauri CLI is
+  upgraded.
 - **Windows tray flyout footer layout and Open window control:** moved the
   notification-silence control directly into the Windows flyout's footer action
   row (`[status] … [open][silence][mark-all][settings][quit]`) with a visible

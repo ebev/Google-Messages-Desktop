@@ -46,6 +46,12 @@ native-feeling, and complete as a desktop citizen.
   (no in-place install while builds are ad-hoc signed; sends no identifiers
   beyond standard HTTP client headers and can be turned off with **Check for
   updates automatically**)
+- **Windows installer upgrades:** running a newer NSIS installer over an
+  existing install now replaces the app files in the same install directory
+  without the prior uninstall-choice page. User settings and WebView profile
+  data are left in place. Downgrades remain disabled. The custom NSIS template
+  is pinned to Tauri v2.11.2 and must be re-audited if `@tauri-apps/cli` is
+  upgraded; validate the no-uninstall upgrade path on Windows before release.
 - Closes to tray instead of quitting (hiding the macOS Dock icon and
   Windows/Linux taskbar presence while in the tray); single-instance enforced;
   window size, position, and maximized state remembered across launches

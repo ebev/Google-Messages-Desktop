@@ -1,5 +1,24 @@
 # TODO
 
+## Unreleased — Windows installer in-place upgrade
+
+- [x] **Newer NSIS installers replace the existing app without first
+  uninstalling:** pinned Tauri `tauri-v2.11.2` installer template skips the
+  reinstall choice page only when the installed version is older and the
+  install is NSIS-based. Same-version maintenance and legacy WiX migration
+  behavior remain intact. `bundle.windows.allowDowngrades: false` retains the
+  downgrade guard; installer files are replaced in the existing install
+  directory, while app data and WebView profile are outside the install
+  directory and untouched.
+- [ ] **Windows device check:** install `vN`, set a preference and pair, then
+  run `vN+1` setup over it. Confirm there is no “Uninstall before installing”
+  page, install path remains the same, app preference and pairing survive.
+  Confirm an older setup cannot silently downgrade the installation.
+- [ ] **Template maintenance:** before changing `@tauri-apps/cli`, diff
+  `src-tauri/windows/nsis/installer.nsi` against that exact version's upstream
+  `crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi` and reapply the
+  small guarded upgrade change.
+
 ## Unreleased — Windows flyout footer layout & Open window control
 
 - [x] **Layout decision (Windows flyout vs macOS menu-bar panel):** on Windows

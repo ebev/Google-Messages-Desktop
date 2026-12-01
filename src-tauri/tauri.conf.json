@@ -22,6 +22,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "windows": {
+      "allowDowngrades": false,
+      "nsis": {
+        "template": "windows/nsis/installer.nsi"
+      }
+    },
     "macOS": {
       "entitlements": "Entitlements.plist",
       "signingIdentity": "-"
