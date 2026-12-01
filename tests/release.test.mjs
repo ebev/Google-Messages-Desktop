@@ -245,6 +245,24 @@ test('checkBaselineTag blocks semantic-release until owner-authorized v2.0.0 tag
     assert.equal(onStaleDev.allowed, false, 'blocked when v2.0.0 is not an ancestor of HEAD');
 });
 
+test('NSIS template upgrades newer versions in place without uninstall and blocks downgrades', () => {
+    const conf = JSON.parse(readFileSync(join(ROOT, 'src-tauri/tauri.conf.json'), 'utf8'));
+    assert.equal(conf.bundle.windows.allowDowngrades, false, 'downgrades remain disabled');
+    assert.equal(conf.bundle.windows.nsis.template, 'windows/nsis/installer.nsi');
+
+    const template = readFileSync(join(ROOT, 'src-tauri/windows/nsis/installer.nsi'), 'utf8');
+    const start = template.indexOf('Function PageReinstall');
+    const end = template.indexOf('Function PageReinstallUpdateSelection', start);
+    assert.ok(start >= 0 && end > start, 'pinned template contains Tauri PageReinstall implementation');
+    const page = template.slice(start, end);
+    assert.match(page, /; BEGIN GOOGLE MESSAGES: default in-place upgrade/);
+    assert.match(page, /\$R0 = 1/);
+    assert.match(page, /Abort/);
+    assert.match(page, /ALLOWDOWNGRADES/);
+    assert.match(page, /StrCpy \$R2 "\$\(addOrReinstall\)"/,
+        'same-version reinstall still uses Tauri maintenance page');
+});
+
 test('semantic-release config and GitHub Actions workflows enforce branch, gate, tag, and snapshot rules', () => {
     const releaserc = JSON.parse(readFileSync(join(ROOT, '.releaserc.json'), 'utf8'));
     assert.deepEqual(releaserc.branches, [
