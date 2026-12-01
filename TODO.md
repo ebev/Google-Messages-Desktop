@@ -62,6 +62,65 @@
     conversation (and to the bare list when none was open).
   - With Messages taken over by another computer, both actions refuse
     ("Messages is open on another computer") and touch nothing.
+## v2.0 — Windows: per-conversation toast grouping in the Action Center
+
+- [x] **Grouping scheme (`toast_tag_for` / `toast_group_for` in `lib.rs`):**
+  - `ToastNotification.Tag` = 16-char lowercase hex FNV-1a 64-bit hash of our
+    notification `id` (`toast_tag_for`, unchanged from the previous `toast_tag`).
+  - `ToastNotification.Group` (`toast_group_for`):
+    - `NotificationKind::Takeover` → `"takeover"` (`TOAST_GROUP_TAKEOVER`,
+      unchanged; never touched by clear-messages).
+    - `NotificationKind::Conversation` (reply-field toasts and conversation
+      unread-increase fallbacks) and titled `NotificationKind::Plain` messages
+      (e.g. short codes, group chats, or duplicate-name fallbacks) →
+      `"conv-<16 hex>"` (21 chars) derived from FNV-1a of the trimmed
+      conversation title, so multiple messages from one sender stack under one
+      group instead of overwriting each other.
+    - `NotificationKind::Plain` without conversation context (empty title,
+      generic `"Google Messages"` fallback, or `"Reply not sent"` failure
+      notice) → `"plain-<16 hex>"` (22 chars), a per-id singleton group.
+  - Verified against `windows` 0.61.3 (`Windows.UI.Notifications`):
+    `ToastNotification::SetTag` / `SetGroup` / `Group` (`IToastNotification2`)
+    and `ToastNotificationHistory::RemoveGroupedTagWithId`,
+    `RemoveGroupWithId`, `GetHistoryWithId` (`IToastNotificationHistory2`), and
+    `ClearWithId`. Windows caps `Tag` and `Group` at 64 characters starting
+    with Windows 10 Creators Update (1703, build 15063; 16 chars on earlier
+    builds) and rejects empty strings.
+- [x] **Bookkeeping (`ToastBookkeeping` / `drain_message_toast_groups`):**
+  tracks `by_id: id -> (group, tag)` and `groups: group -> {tags}` alongside
+  live `ToastNotification` handles in `windows_native::ToastStore`.
+  - Closing one notification by `id` removes only that `(tag, group)` via
+    `RemoveGroupedTagWithId` (leaving other stacked messages in the same
+    conversation and all other conversations intact; takeover falls back to its
+    fixed `"takeover"` group even if not in memory).
+  - Clearing all message notifications drains every non-takeover group from
+    `ToastBookkeeping`, drops only message handles (keeping the takeover
+    `ToastNotification` object alive so its `Activated` handler still fires),
+    and invokes `RemoveGroupWithId` for each message group.
+- [ ] **Known limits:**
+  - **In-memory group enumeration:** `close_notification(id)` only knows the
+    per-conversation group for notifications tracked in the current process
+    run (takeover is the exception because its group is fixed). On clean quit
+    `quit_app` calls `ClearWithId`, so leftovers only happen after an unclean
+    exit; `clear_notifications()` also does a best-effort sweep via
+    `GetHistoryWithId(app_id)` to catch any leftover non-takeover groups,
+    falling back quietly to the in-memory group list if Windows rejects
+    `GetHistoryWithId` for an unpackaged AUMID.
+  - **Logical grouping vs. XML `<header>`:** `ToastNotification.Group` governs
+    replacement/stacking and per-group history removal; it does not by itself
+    render a custom visual section header in Action Center (that would require
+    a `<header>` XML element, left for follow-up after Windows device testing).
+  - **Web `Notification.tag` replacement:** if the Messages web page sends two
+    notifications with the exact same `tag`, `init_script.js` assigns the same
+    `id` (same `Tag` + `Group`), preserving Web Notification replacement
+    semantics; distinct notification ids for the same conversation stack.
+- [ ] **Device checks (Windows):**
+  - Two messages from one sender → two toasts under one group (neither replaces
+    the other).
+  - Reading the conversation on the phone clears both toasts.
+  - A third conversation's toast stays unaffected.
+  - Takeover alert stays in its own group, survives clearing message toasts,
+    and is cleared only by its own path (session moving back / No / quit).
 
 ## v2.0 — Update check (check-only; release-page link)
 
@@ -457,7 +516,7 @@ Type-checking for Windows on the Mac works with a stand-in `llvm-rc` on `PATH`
   - `Conversation { quick_action }`: title + body, a text `<input>` with placeholder "Reply…", a "Send" button bound to that input (`hint-inputId`), the quick-action emoji button if configured, and "Mark as read". Toasts allow up to five actions **(confirm)**, so all of these fit.
 - [x] **Escape title, body and emoji for XML** before building the document; these come from message content.
 - [x] **Sound and Focus Assist:** use the default toast sound; let Windows apply Focus Assist / Do Not Disturb. No custom handling.
-- [ ] **Out of scope for the first version:** contact avatars, inline images, and per-conversation grouping in the notification center.
+- [ ] **Out of scope for the first version:** contact avatars and inline images (per-conversation grouping is implemented in v2.0 above).
 
 ### 4. Handling clicks, replies and buttons
 - [x] **Subscribe to `Activated` on each toast** and cast the args to `ToastActivatedEventArgs`: `Arguments()` identifies the button, `UserInput()` carries the reply text. `UserInput` needs Windows 10 version 1903 or later **(confirm)**; on older builds send the toast without the reply field.

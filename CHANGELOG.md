@@ -64,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restarts.
 
 ### Changed
+- **Windows: messages from the same conversation stack in the Action Center
+  instead of replacing one another.** Native Windows toasts now assign each
+  conversation a stable hashed `Group` (derived from the conversation title,
+  shared by reply-field toasts and conversation unread-increase fallbacks)
+  while keeping `Tag` unique per notification id, so multiple messages from one
+  sender keep their own stacked entries instead of overwriting each other.
+  Clearing message notifications removes every active message group while
+  leaving the "open on another computer" takeover alert in its own untouched
+  group.
 - **macOS notifications now use the UserNotifications framework**
   (`UNUserNotificationCenter`) instead of the deprecated `NSUserNotification`.
   Each notification is delivered under a registered category, so Copy code,

@@ -140,6 +140,11 @@ const TOAST_ARG_NO: &str = "no";
 const TOAST_ARG_COPY_CODE: &str = "copycode";
 #[cfg(any(windows, test))]
 const TOAST_REPLY_INPUT: &str = "reply";
+// Toast group for the "open on another computer" alert. Message toasts use
+// per-conversation hashed groups (`conv-<16 hex>`) or per-id singleton groups
+// (`plain-<16 hex>`), so clearing message groups never touches takeover.
+#[cfg(any(windows, test))]
+const TOAST_GROUP_TAKEOVER: &str = "takeover";
 
 #[cfg(windows)]
 const WINDOWS_BROWSER_ARGS: &str =
@@ -2063,16 +2068,139 @@ fn toast_xml(title: &str, body: &str, kind: &NotificationKind) -> String {
     xml
 }
 
-// A short, stable tag for a toast, derived from our notification id (FNV-1a).
-// Windows limits tag length, and ids can be long and contain any character.
+// Short, stable FNV-1a 64-bit hash formatted as 16 lowercase hex chars.
+// Windows limits ToastNotification Tag and Group length (64 chars; 16 chars
+// before Windows 10 Creators Update / build 15063) and forbids empty strings,
+// while our notification ids and conversation titles can be arbitrarily long
+// or contain any Unicode characters.
 #[cfg(any(windows, test))]
-fn toast_tag(id: &str) -> String {
+fn toast_hash(value: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in id.bytes() {
+    for byte in value.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+// A short, stable tag for a toast, derived from our notification id.
+#[cfg(any(windows, test))]
+fn toast_tag_for(id: &str) -> String {
+    toast_hash(id)
+}
+
+// Computes the Windows Action Center `Group` for a toast:
+// - `Takeover`: fixed `"takeover"` group (never cleared by clear-messages).
+// - `Conversation` (reply-field toasts and conversation unread-fallbacks) and
+//   titled `Plain` message toasts (e.g. short codes, group chats, or fallback
+//   notifications when two contacts share a name): stable hashed group derived
+//   from the conversation title (`conv-<16 hex>`), so multiple messages from
+//   one conversation stack under one group instead of overwriting each other.
+// - `Plain` notifications without conversation context (empty title, generic
+//   app-level fallback, or reply-failed notices): per-id singleton group
+//   (`plain-<16 hex>`).
+#[cfg(any(windows, test))]
+fn toast_group_for(kind: &NotificationKind, title: &str, id: &str) -> String {
+    match kind {
+        NotificationKind::Takeover => TOAST_GROUP_TAKEOVER.to_string(),
+        NotificationKind::Conversation { .. } => {
+            let key = title.trim();
+            if key.is_empty() {
+                format!("plain-{}", toast_hash(id))
+            } else {
+                format!("conv-{}", toast_hash(key))
+            }
+        }
+        NotificationKind::Plain => {
+            let key = title.trim();
+            if key.is_empty()
+                || key == APP_NAME
+                || id == "gm-unread-fallback"
+                || id == "gm-reply-failed"
+            {
+                format!("plain-{}", toast_hash(id))
+            } else {
+                format!("conv-{}", toast_hash(key))
+            }
+        }
+    }
+}
+
+// Removes every message group from `groups`, leaving `TOAST_GROUP_TAKEOVER`
+// untouched, and returns the removed group names so Windows can remove each
+// group from `ToastNotificationHistory`.
+#[cfg(any(windows, test))]
+fn drain_message_toast_groups(
+    groups: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> Vec<String> {
+    let message_groups: Vec<String> = groups
+        .keys()
+        .filter(|group| group.as_str() != TOAST_GROUP_TAKEOVER)
+        .cloned()
+        .collect();
+    for group in &message_groups {
+        groups.remove(group);
+    }
+    message_groups
+}
+
+// In-memory bookkeeping of active Windows toasts so `close_notification(id)`
+// knows which `(group, tag)` pair to remove via `RemoveGroupedTagWithId`, and
+// `clear_notifications()` can enumerate all active message groups without
+// touching the takeover group.
+#[cfg(any(windows, test))]
+#[derive(Default, Debug)]
+struct ToastBookkeeping {
+    // Our notification id -> (group, tag)
+    by_id: std::collections::HashMap<String, (String, String)>,
+    // Toast group -> set of active toast tags in that group
+    groups: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+#[cfg(any(windows, test))]
+impl ToastBookkeeping {
+    fn record(&mut self, id: &str, group: String, tag: String) {
+        if let Some((old_group, old_tag)) = self.by_id.remove(id) {
+            if let Some(tags) = self.groups.get_mut(&old_group) {
+                tags.remove(&old_tag);
+                if tags.is_empty() {
+                    self.groups.remove(&old_group);
+                }
+            }
+        }
+        self.groups
+            .entry(group.clone())
+            .or_default()
+            .insert(tag.clone());
+        self.by_id.insert(id.to_string(), (group, tag));
+    }
+
+    fn remove_by_id(&mut self, id: &str) -> Option<(String, String)> {
+        let (group, tag) = self.by_id.remove(id)?;
+        if let Some(tags) = self.groups.get_mut(&group) {
+            tags.remove(&tag);
+            if tags.is_empty() {
+                self.groups.remove(&group);
+            }
+        }
+        Some((group, tag))
+    }
+
+    fn clear_message_groups(&mut self) -> Vec<String> {
+        let removed = drain_message_toast_groups(&mut self.groups);
+        self.by_id
+            .retain(|_, (group, _)| group == TOAST_GROUP_TAKEOVER);
+        removed
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    fn clear_all(&mut self) {
+        self.by_id.clear();
+        self.groups.clear();
+    }
 }
 
 // =============================================================================
@@ -4088,30 +4216,27 @@ mod windows_native {
 
     use crate::{NotificationAction, NotificationKind};
 
-    // Toast groups. Clearing message notifications removes one group and
-    // leaves the takeover toast alone.
-    const GROUP_MESSAGES: &str = "messages";
-    const GROUP_TAKEOVER: &str = "takeover";
-
     // Shown next to the app name on toasts.
     const TOAST_ICON: &[u8] = include_bytes!("../icons/128x128.png");
 
     // The AppUserModelID toasts are sent under; set once at startup.
     static APP_ID: OnceLock<HSTRING> = OnceLock::new();
-    // Toasts we have shown, by our notification id. A toast only reports
-    // clicks while its object is alive, so they are kept until closed.
-    static TOASTS: OnceLock<Mutex<HashMap<String, ToastNotification>>> = OnceLock::new();
 
-    fn toasts() -> &'static Mutex<HashMap<String, ToastNotification>> {
-        TOASTS.get_or_init(|| Mutex::new(HashMap::new()))
+    #[derive(Default)]
+    struct ToastStore {
+        // Toasts we have shown, by our notification id. A toast only reports
+        // clicks while its object is alive, so they are kept until closed.
+        handles: HashMap<String, ToastNotification>,
+        // Active id -> (group, tag) and group -> tags bookkeeping so close and
+        // clear-messages can remove the exact per-conversation groups without
+        // touching the takeover toast.
+        bookkeeping: crate::ToastBookkeeping,
     }
 
-    fn group_for(id: &str) -> &'static str {
-        if crate::is_takeover_notification(id) {
-            GROUP_TAKEOVER
-        } else {
-            GROUP_MESSAGES
-        }
+    static TOASTS: OnceLock<Mutex<ToastStore>> = OnceLock::new();
+
+    fn toasts() -> &'static Mutex<ToastStore> {
+        TOASTS.get_or_init(|| Mutex::new(ToastStore::default()))
     }
 
     fn set_registry_string(key: &str, name: &str, value: &str) {
@@ -4172,10 +4297,12 @@ mod windows_native {
         let document = XmlDocument::new()?;
         document.LoadXml(&HSTRING::from(crate::toast_xml(&title, body, &kind)))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
-        // Showing a toast with the tag and group of one still on screen
-        // replaces it, so a conversation never has two.
-        toast.SetTag(&HSTRING::from(crate::toast_tag(&id)))?;
-        toast.SetGroup(&HSTRING::from(group_for(&id)))?;
+        let tag = crate::toast_tag_for(&id);
+        let group = crate::toast_group_for(&kind, &title, &id);
+        // Same (Tag, Group) replaces an existing toast; distinct Tags in the
+        // same Group stack under that conversation's group in the Action Center.
+        toast.SetTag(&HSTRING::from(&tag))?;
+        toast.SetGroup(&HSTRING::from(&group))?;
 
         let handler_app = app.clone();
         let handler_id = id.clone();
@@ -4218,8 +4345,9 @@ mod windows_native {
         ))?;
 
         ToastNotificationManager::CreateToastNotifierWithId(app_id)?.Show(&toast)?;
-        if let Ok(mut guard) = toasts().lock() {
-            guard.insert(id, toast);
+        if let Ok(mut store) = toasts().lock() {
+            store.bookkeeping.record(&id, group, tag);
+            store.handles.insert(id, toast);
         }
         Ok(())
     }
@@ -4263,39 +4391,85 @@ mod windows_native {
     }
 
     pub fn close_notification(id: &str) {
-        if let Ok(mut guard) = toasts().lock() {
-            guard.remove(id);
-        }
+        let target = toasts()
+            .lock()
+            .ok()
+            .and_then(|mut store| {
+                store.handles.remove(id);
+                store.bookkeeping.remove_by_id(id)
+            })
+            .or_else(|| {
+                // Allow closing the takeover alert even if it wasn't recorded
+                // in this run's map.
+                crate::is_takeover_notification(id).then(|| {
+                    (
+                        crate::TOAST_GROUP_TAKEOVER.to_string(),
+                        crate::toast_tag_for(id),
+                    )
+                })
+            });
+        let Some((group, tag)) = target else {
+            return;
+        };
         let Some(app_id) = APP_ID.get() else {
             return;
         };
         if let Ok(history) = ToastNotificationManager::History() {
             let _ = history.RemoveGroupedTagWithId(
-                &HSTRING::from(crate::toast_tag(id)),
-                &HSTRING::from(group_for(id)),
+                &HSTRING::from(&tag),
+                &HSTRING::from(&group),
                 app_id,
             );
         }
     }
 
-    // Removes every message toast. The takeover toast is left in place: it
-    // is cleared only when the session comes back.
+    // Removes every message toast across all conversation and plain groups.
+    // The takeover toast lives in its own group and is left in place: it is
+    // cleared only when the session comes back.
     pub fn clear_notifications() {
-        if let Ok(mut guard) = toasts().lock() {
-            guard.retain(|id, _| crate::is_takeover_notification(id));
-        }
+        let mut groups: Vec<String> = toasts()
+            .lock()
+            .map(|mut guard| {
+                let store = &mut *guard;
+                let removed = store.bookkeeping.clear_message_groups();
+                store
+                    .handles
+                    .retain(|id, _| store.bookkeeping.contains_id(id));
+                removed
+            })
+            .unwrap_or_default();
         let Some(app_id) = APP_ID.get() else {
             return;
         };
         if let Ok(history) = ToastNotificationManager::History() {
-            let _ = history.RemoveGroupWithId(&HSTRING::from(GROUP_MESSAGES), app_id);
+            // Also sweep any non-takeover groups still present in Action Center
+            // (e.g. left behind after an unclean exit), if the OS lets us query
+            // history for our AUMID.
+            if let Ok(existing) = history.GetHistoryWithId(app_id) {
+                let count = existing.Size().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(group) = existing.GetAt(i).and_then(|toast| toast.Group()) {
+                        let group = group.to_string();
+                        if !group.is_empty()
+                            && group != crate::TOAST_GROUP_TAKEOVER
+                            && !groups.contains(&group)
+                        {
+                            groups.push(group);
+                        }
+                    }
+                }
+            }
+            for group in &groups {
+                let _ = history.RemoveGroupWithId(&HSTRING::from(group), app_id);
+            }
         }
     }
 
     // Removes all of the app's toasts, including the takeover one (on quit).
     pub fn remove_all_notifications() {
-        if let Ok(mut guard) = toasts().lock() {
-            guard.clear();
+        if let Ok(mut store) = toasts().lock() {
+            store.handles.clear();
+            store.bookkeeping.clear_all();
         }
         let Some(app_id) = APP_ID.get() else {
             return;
@@ -5028,13 +5202,203 @@ mod tests {
 
     #[test]
     fn toast_tags_are_short_stable_and_distinct() {
-        let tag = toast_tag("gm-conv-Some very long conversation title with emoji 🎉");
+        let tag = toast_tag_for("gm-conv-Some very long conversation title with emoji 🎉");
         assert_eq!(tag.len(), 16);
         assert_eq!(
             tag,
-            toast_tag("gm-conv-Some very long conversation title with emoji 🎉")
+            toast_tag_for("gm-conv-Some very long conversation title with emoji 🎉")
         );
-        assert_ne!(tag, toast_tag("gm-conv-Bob"));
+        assert_ne!(tag, toast_tag_for("gm-conv-Bob"));
+        // Unchanged FNV-1a 64-bit semantics.
+        assert_eq!(toast_tag_for("gm-conv-Bob"), "7c044fff7bcbf04c");
+        assert_eq!(toast_tag_for(""), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn toast_group_for_conversations_is_stable_length_capped_and_per_conversation() {
+        const MAX_WINDOWS_GROUP_LEN: usize = 64;
+        let conv_with_emoji = NotificationKind::Conversation {
+            quick_action: Some("👍".into()),
+        };
+        let conv_plain = NotificationKind::Conversation { quick_action: None };
+
+        // Two messages in the same conversation share one group while keeping
+        // distinct tags so they stack in the Action Center.
+        let g1 = toast_group_for(&conv_with_emoji, "Alice", "msg-1");
+        let g2 = toast_group_for(&conv_plain, "Alice", "msg-2");
+        assert_eq!(g1, g2);
+        assert_ne!(toast_tag_for("msg-1"), toast_tag_for("msg-2"));
+
+        // Unread-fallback notification for Alice joins the same conversation group.
+        let fallback_conv = toast_group_for(&conv_plain, "Alice", "gm-conv-Alice");
+        let fallback_plain = toast_group_for(&NotificationKind::Plain, "Alice", "gm-conv-Alice");
+        assert_eq!(g1, fallback_conv);
+        assert_eq!(g1, fallback_plain);
+
+        // Distinct conversations get distinct groups, never colliding with takeover.
+        let g_bob = toast_group_for(&conv_with_emoji, "Bob", "msg-3");
+        assert_ne!(g1, g_bob);
+        assert_ne!(g1, TOAST_GROUP_TAKEOVER);
+        assert_ne!(g_bob, TOAST_GROUP_TAKEOVER);
+
+        // Very long Unicode/emoji titles stay non-empty and within Windows' 64-char limit.
+        let long_title = "Some very long conversation title with emoji 🎉 ".repeat(10);
+        let g_long = toast_group_for(&conv_with_emoji, &long_title, "msg-4");
+        assert!(!g_long.is_empty());
+        assert!(g_long.len() <= MAX_WINDOWS_GROUP_LEN);
+        assert_eq!(g_long, toast_group_for(&conv_plain, &long_title, "msg-5"));
+    }
+
+    #[test]
+    fn toast_group_for_plain_and_takeover_keeps_separate_groups() {
+        const MAX_WINDOWS_GROUP_LEN: usize = 64;
+
+        // Takeover stays in its own fixed group regardless of title/id.
+        let takeover = toast_group_for(
+            &NotificationKind::Takeover,
+            "Google Messages is open on another computer",
+            TAKEOVER_NOTIFICATION_ID,
+        );
+        assert_eq!(takeover, TOAST_GROUP_TAKEOVER);
+        assert!(takeover.len() <= MAX_WINDOWS_GROUP_LEN);
+
+        // Plain notifications without conversation context get per-id singleton groups.
+        let plain_empty_1 = toast_group_for(&NotificationKind::Plain, "", "notice-1");
+        let plain_empty_2 = toast_group_for(&NotificationKind::Plain, "", "notice-2");
+        assert!(!plain_empty_1.is_empty());
+        assert!(plain_empty_1.len() <= MAX_WINDOWS_GROUP_LEN);
+        assert_ne!(plain_empty_1, plain_empty_2);
+        assert_ne!(plain_empty_1, TOAST_GROUP_TAKEOVER);
+
+        let generic_fallback =
+            toast_group_for(&NotificationKind::Plain, APP_NAME, "gm-unread-fallback");
+        let reply_failed = toast_group_for(
+            &NotificationKind::Plain,
+            "Reply not sent",
+            "gm-reply-failed",
+        );
+        assert_ne!(generic_fallback, reply_failed);
+        assert_ne!(generic_fallback, TOAST_GROUP_TAKEOVER);
+        assert_ne!(reply_failed, TOAST_GROUP_TAKEOVER);
+
+        // Plain notifications from a real sender (e.g. short code without reply box)
+        // still group by that sender's title.
+        let shortcode_1 = toast_group_for(&NotificationKind::Plain, "22000", "otp-1");
+        let shortcode_2 = toast_group_for(&NotificationKind::Plain, "22000", "otp-2");
+        assert_eq!(shortcode_1, shortcode_2);
+        assert_ne!(shortcode_1, generic_fallback);
+    }
+
+    #[test]
+    fn drain_message_toast_groups_removes_all_message_groups_and_leaves_takeover() {
+        use std::collections::{HashMap, HashSet};
+
+        let alice_group = toast_group_for(
+            &NotificationKind::Conversation { quick_action: None },
+            "Alice",
+            "m1",
+        );
+        let bob_group = toast_group_for(
+            &NotificationKind::Conversation { quick_action: None },
+            "Bob",
+            "m3",
+        );
+        let plain_group = toast_group_for(&NotificationKind::Plain, "", "notice-1");
+
+        let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
+        groups.insert(
+            alice_group.clone(),
+            HashSet::from([toast_tag_for("m1"), toast_tag_for("m2")]),
+        );
+        groups.insert(bob_group.clone(), HashSet::from([toast_tag_for("m3")]));
+        groups.insert(
+            plain_group.clone(),
+            HashSet::from([toast_tag_for("notice-1")]),
+        );
+        groups.insert(
+            TOAST_GROUP_TAKEOVER.to_string(),
+            HashSet::from([toast_tag_for(TAKEOVER_NOTIFICATION_ID)]),
+        );
+
+        let removed: HashSet<String> = drain_message_toast_groups(&mut groups)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            removed,
+            HashSet::from([alice_group, bob_group, plain_group])
+        );
+        assert!(!removed.contains(TOAST_GROUP_TAKEOVER));
+
+        // Only the takeover group and its tag remain in the map.
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups.get(TOAST_GROUP_TAKEOVER),
+            Some(&HashSet::from([toast_tag_for(TAKEOVER_NOTIFICATION_ID)]))
+        );
+    }
+
+    #[test]
+    fn toast_bookkeeping_tracks_close_and_clear_without_touching_takeover() {
+        use std::collections::HashSet;
+
+        let conv = NotificationKind::Conversation { quick_action: None };
+        let g_alice = toast_group_for(&conv, "Alice", "m1");
+        let g_bob = toast_group_for(&conv, "Bob", "m3");
+        let g_plain = toast_group_for(&NotificationKind::Plain, APP_NAME, "gm-unread-fallback");
+        let g_takeover = toast_group_for(
+            &NotificationKind::Takeover,
+            "Open elsewhere",
+            TAKEOVER_NOTIFICATION_ID,
+        );
+
+        let mut book = ToastBookkeeping::default();
+        book.record("m1", g_alice.clone(), toast_tag_for("m1"));
+        book.record("m2", g_alice.clone(), toast_tag_for("m2"));
+        book.record("m3", g_bob.clone(), toast_tag_for("m3"));
+        book.record(
+            "gm-unread-fallback",
+            g_plain.clone(),
+            toast_tag_for("gm-unread-fallback"),
+        );
+        book.record(
+            TAKEOVER_NOTIFICATION_ID,
+            g_takeover.clone(),
+            toast_tag_for(TAKEOVER_NOTIFICATION_ID),
+        );
+
+        // Closing one message from Alice removes only that toast; Alice's second
+        // message, Bob, plain, and takeover remain.
+        assert_eq!(
+            book.remove_by_id("m1"),
+            Some((g_alice.clone(), toast_tag_for("m1")))
+        );
+        assert!(!book.contains_id("m1"));
+        assert!(book.contains_id("m2"));
+        assert!(book.contains_id("m3"));
+        assert!(book.contains_id(TAKEOVER_NOTIFICATION_ID));
+
+        // Closing Alice's second message empties Alice's group while keeping Bob.
+        assert_eq!(
+            book.remove_by_id("m2"),
+            Some((g_alice.clone(), toast_tag_for("m2")))
+        );
+        assert!(!book.contains_id("m2"));
+        assert_eq!(book.remove_by_id("m2"), None);
+
+        // Re-recording the same id replaces its entry cleanly without leaving stale groups.
+        book.record("m4", g_alice.clone(), toast_tag_for("m4"));
+        book.record("m4", g_alice.clone(), toast_tag_for("m4"));
+        // Clearing messages removes Bob + plain + Alice, leaving takeover.
+        let cleared: HashSet<String> = book.clear_message_groups().into_iter().collect();
+        assert_eq!(cleared, HashSet::from([g_alice, g_bob, g_plain]));
+        assert!(!book.contains_id("m3"));
+        assert!(!book.contains_id("m4"));
+        assert!(!book.contains_id("gm-unread-fallback"));
+        assert!(book.contains_id(TAKEOVER_NOTIFICATION_ID));
+
+        // Quit clears everything, including takeover.
+        book.clear_all();
+        assert!(!book.contains_id(TAKEOVER_NOTIFICATION_ID));
     }
 
     #[test]

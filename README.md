@@ -63,8 +63,10 @@ native-feeling, and complete as a desktop citizen.
   otherwise a "Reply not sent" notification keeps the text), a configurable
   **Quick action** emoji (Off / 👍 / ❤️ / 🙂, or pick any from Settings),
   and **Mark as read**. Windows notifications are native toasts with the
-  same fields (the WebView2 web-notification path was removed) and a toast
-  with a reply box stays on screen until answered or dismissed
+  same fields (the WebView2 web-notification path was removed); messages from
+  the same conversation stack under a per-conversation group in the Action
+  Center instead of replacing one another, and a toast with a reply box stays
+  on screen until answered or dismissed
 - **Drag and drop files:** drop files (one or several) from Finder or
   Explorer onto an open chat to attach them, as in the browser
 - **Copy verification codes from the notification:** when a message
