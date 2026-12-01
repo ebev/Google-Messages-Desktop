@@ -1,23 +1,23 @@
 name: build-artifacts
 
-# Every push to the build branches produces downloadable artifacts on this
-# workflow's run page: per-arch Windows NSIS installers, deb/rpm, and the
-# macOS dmg, posted to one stable rolling snapshots release. Superseded runs
-# cancel themselves, so the latest push always wins.
+# Manual-only diagnostic package build (workflow_dispatch).
+#
+# Automatic rolling `snapshots` release publication has been retired in favor
+# of semantic-release prereleases on `dev` (`vX.Y.Z-dev.N`) and stable releases
+# on `main` (`vX.Y.Z`), built and attached by `release-packages` (release.yml).
+# The historical `snapshots` GitHub Release is intentionally left untouched;
+# this workflow uploads run-scoped Actions artifacts only and never mutates
+# any GitHub Release.
 #
 # GitHub primary: Gitea receives this repo as a backup mirror and has no
 # native Windows runner, so the job is gated on github.server_url and a
-# Gitea push skips it cleanly. To restore Gitea packaging, restore the
-# cross-compile flavor (runs-on windows-cross-latest, --runner cargo-xwin,
-# the Gitea asset API) from this file's git history and drop the gate.
+# Gitea run skips it cleanly.
 
 on:
-  push:
-    branches: [main, v1.5]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: artifacts-${{ github.ref }}
@@ -34,16 +34,24 @@ jobs:
         include:
           - os: ubuntu-latest
             targets: deb,rpm
+            artifact_name: packages-linux
           - os: windows-latest
             targets: nsis
             tarch: x86_64-pc-windows-msvc
+            artifact_name: packages-windows-x64
           - os: windows-latest
             targets: nsis
             tarch: aarch64-pc-windows-msvc
+            artifact_name: packages-windows-arm64
           - os: macos-latest
             targets: dmg
+            artifact_name: packages-macos-arm64
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
       - run: npm ci
       # Same packages as scripts/setup-dev.sh installs on apt-based distros.
       - name: Install Linux build dependencies
@@ -73,100 +81,30 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: npm run tauri build -- -b dmg
 
-      - name: Post artifacts to the snapshots release
+      - name: Stage build artifacts
         shell: bash
         env:
           OS: ${{ matrix.os }}
           TARCH: ${{ matrix.tarch }}
-          REF: ${{ github.ref }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          API: https://api.github.com/repos/${{ github.repository }}
-          UPLOAD: https://uploads.github.com/repos/${{ github.repository }}
         run: |
           set -euo pipefail
-          # Stable rolling page: one snapshots release, replaced per push. It
-          # deliberately does NOT carry the crate version — it is a rolling
-          # page, not a version snapshot.
-          snaptag="snapshots"
+          mkdir -p staged-artifacts
           case "$OS" in
             ubuntu-latest)
-              base="src-tauri/target/release/bundle"
-              set -- "$base/deb/"*.deb "$base/rpm/"*.rpm
+              cp src-tauri/target/release/bundle/deb/*.deb staged-artifacts/
+              cp src-tauri/target/release/bundle/rpm/*.rpm staged-artifacts/
               ;;
             windows-latest)
-              set -- "src-tauri/target/${{ matrix.tarch }}/release/bundle/nsis/"*-setup.exe
+              cp "src-tauri/target/$TARCH/release/bundle/nsis/"*-setup.exe staged-artifacts/
               ;;
             macos-latest)
-              set -- "src-tauri/target/release/bundle/dmg/"*.dmg
+              cp src-tauri/target/release/bundle/dmg/*.dmg staged-artifacts/
               ;;
             *) echo "Unknown matrix.os: $OS"; exit 1 ;;
           esac
-          [ -e "$1" ] || { echo "No artifacts built for $OS"; exit 1; }
-          # Snapshot assets carry the OS and arch, so one rolling page lists one
-          # stable name per platform ("Google-Messages-windows-x64-setup.exe").
-          target_name() {
-            case "$OS" in
-              ubuntu-latest)
-                case "$(basename "$1")" in
-                  *.deb) echo "Google-Messages-linux-amd64.deb" ;;
-                  *.rpm) echo "Google-Messages-linux-x86_64.rpm" ;;
-                esac ;;
-              macos-latest) echo "Google-Messages-macos-aarch64.dmg" ;;
-              windows-latest)
-                case "$TARCH" in
-                  aarch64-*) echo "Google-Messages-windows-arm64-setup.exe" ;;
-                  *) echo "Google-Messages-windows-x64-setup.exe" ;;
-                esac ;;
-            esac
-          }
-          expected=()
-          for f in "$@"; do expected+=("$(target_name "$f")"); done
-          auth="Authorization: Bearer $TOKEN"
-          resp=$(mktemp)
-          code=$(curl -sS -o "$resp" -w '%{http_code}' -H "$auth" "$API/releases/tags/$snaptag")
-          if [ "$code" = "404" ]; then
-            code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST \
-              -H "$auth" -H 'Content-Type: application/json' \
-              -d "{\"tag_name\":\"$snaptag\",\"name\":\"$snaptag\",\"body\":\"rolling build of $REF\",\"prerelease\":true}" \
-              "$API/releases")
-            # GitHub answers 422 (not 409) when the tag already has a release.
-            if [ "$code" = "422" ] || [ "$code" = "409" ]; then
-              echo "Release created concurrently, re-reading it"
-              code=$(curl -sS -o "$resp" -w '%{http_code}' -H "$auth" "$API/releases/tags/$snaptag")
-            fi
-          fi
-          case "$code" in
-            200|201) ;;
-            *)
-              echo "Release lookup/creation failed for $snaptag (HTTP $code):"
-              cat "$resp"; exit 1
-              ;;
-          esac
-          id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['id'])" "$resp")
-          echo "Using snapshots release $id for $snaptag"
-          for f in "$@"; do
-            name=$(target_name "$f")
-            assets_json="$(curl -sS -H "$auth" "$API/releases/$id/assets?per_page=100")"
-            del_ids=$(printf '%s' "$assets_json" | python3 -c "import json,sys; asset_name=sys.argv[1]; [print(a['id']) for a in json.load(sys.stdin) if a.get('name')==asset_name]" "$name")
-            for aid in $del_ids; do
-              dcode=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/assets/$aid")
-              echo "Deleted stale asset id $aid (HTTP $dcode)"
-            done
-            ucode=$(curl -sS -o "$resp" -w '%{http_code}' -X POST -H "$auth" \
-              -H 'Content-Type: application/octet-stream' \
-              --data-binary "@$f" \
-              "$UPLOAD/releases/$id/assets?name=${name// /%20}")
-            if [ "$ucode" != "201" ]; then
-              echo "Upload of $name failed (HTTP $ucode):"
-              cat "$resp"; exit 1
-            fi
-            echo "Uploaded asset: $name"
-          done
-
-          # Read the release back and verify every expected asset name exists.
-          code=$(curl -sS -o "$resp" -w '%{http_code}' -H "$auth" "$API/releases/$id/assets?per_page=100")
-          if [ "$code" != "200" ]; then
-            echo "Asset listing failed (HTTP $code):"
-            cat "$resp"; exit 1
-          fi
-          python3 -c "import json,sys; a=json.load(open(sys.argv[1])); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: staged-artifacts/*
+          if-no-files-found: error

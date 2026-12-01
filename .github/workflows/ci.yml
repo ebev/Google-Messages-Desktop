@@ -4,9 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   script-tests:
@@ -105,3 +108,71 @@ jobs:
         run: cargo xwin build --target x86_64-pc-windows-msvc
       - name: Clippy (Windows cross, advisory)
         run: cargo xwin clippy --target x86_64-pc-windows-msvc
+
+  # Semantic-release runs ONLY after the full JS + macOS + Linux + Windows gate
+  # succeeds on GitHub pushes to `main` or `dev` — never on PRs, other branches,
+  # or Gitea. Furthermore, it no-ops until the owner-authorized stable baseline
+  # tag `v2.0.0` exists in HEAD ancestry.
+  semantic-release:
+    name: Semantic Release
+    needs: [script-tests, rust, windows]
+    if: >-
+      success() &&
+      github.server_url == 'https://github.com' &&
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.release.outputs.released || 'false' }}
+      tag: ${{ steps.release.outputs.tag || '' }}
+      version: ${{ steps.release.outputs.version || '' }}
+      prerelease: ${{ steps.release.outputs.prerelease || 'false' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check v2.0.0 baseline safety gate
+        id: baseline
+        run: node scripts/release-helpers.mjs check-baseline
+      - name: Install semantic-release toolchain
+        if: steps.baseline.outputs.allowed == 'true'
+        run: |
+          npm --prefix /tmp/semantic-release install --no-audit --no-fund \
+            semantic-release@24.2.9 \
+            @semantic-release/commit-analyzer@13.0.1 \
+            @semantic-release/release-notes-generator@14.1.1 \
+            @semantic-release/exec@7.1.0 \
+            @semantic-release/git@10.0.1 \
+            @semantic-release/github@11.0.6 \
+            conventional-changelog-conventionalcommits@8.0.0
+      - name: Run semantic-release
+        id: release
+        if: steps.baseline.outputs.allowed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_PATH: /tmp/semantic-release/node_modules
+        run: /tmp/semantic-release/node_modules/.bin/semantic-release
+
+  # Tags pushed with GITHUB_TOKEN do not trigger `on: push: tags` workflows in
+  # GitHub Actions, so invoke release-packages directly via workflow_call when
+  # semantic-release actually published a release.
+  release-packages:
+    name: Release packages
+    needs: [semantic-release]
+    if: >-
+      success() &&
+      github.server_url == 'https://github.com' &&
+      needs.semantic-release.outputs.released == 'true' &&
+      needs.semantic-release.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.semantic-release.outputs.tag }}

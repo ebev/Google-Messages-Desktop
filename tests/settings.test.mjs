@@ -385,3 +385,38 @@ test('Updates section restores saved Pre-release channel on load and renders Pre
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(s.sent('open_external'), [{ url: releaseUrl }]);
 });
+
+test('Updates section renders -dev.N prerelease version, Pre-release badge, and opens its release download link', async (t) => {
+    const releaseUrl = 'https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.1-dev.1';
+    const s = await loadSettings({
+        settings: { update_channel: 'prerelease' },
+        checkForUpdates: () =>
+            Promise.resolve({
+                currentVersion: '2.0.0',
+                buildSha: 'abc1234',
+                buildDate: '2026-12-01',
+                status: 'update_available',
+                latestVersion: '2.0.1-dev.1',
+                releaseUrl,
+                isPrerelease: true,
+            }),
+    });
+    t.after(s.close);
+
+    s.document.getElementById('checkUpdatesBtn').click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const statusEl = s.document.getElementById('updateStatus');
+    assert.equal(statusEl.hidden, false);
+    assert.match(statusEl.textContent, /Update available: v2\.0\.1-dev\.1/);
+    const tag = statusEl.querySelector('.prerelease-tag');
+    assert.ok(tag, 'Pre-release badge rendered for -dev.N update');
+    assert.equal(tag.textContent.trim(), 'Pre-release');
+
+    const downloadBtn = s.document.getElementById('downloadUpdateBtn');
+    assert.equal(downloadBtn.hidden, false);
+    assert.equal(downloadBtn.textContent.trim(), 'Download');
+    downloadBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(s.sent('open_external'), [{ url: releaseUrl }]);
+});

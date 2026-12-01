@@ -2,6 +2,13 @@ name: release-packages
 
 # Version tag -> per-OS packages uploaded straight to the GitHub release.
 #
+# Triggers both on:
+# - `push: tags: ['v*']` (for manual owner-created tags, including the initial
+#   stable `v2.0.0` baseline tag)
+# - `workflow_call` (called by ci.yml immediately after semantic-release creates
+#   a `vX.Y.Z` or `vX.Y.Z-dev.N` tag and GitHub release, since GITHUB_TOKEN tag
+#   pushes do not fire `on: push: tags`)
+#
 # GitHub primary: the repo's primary CI lives on GitHub; Gitea receives this
 # repo as a backup mirror and has no native Windows runner, so every job is
 # gated on github.server_url and a Gitea push skips all jobs cleanly instead
@@ -13,12 +20,18 @@ name: release-packages
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach packages for (e.g. v2.0.1 or v2.0.1-dev.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -42,22 +55,24 @@ jobs:
             targets: dmg
     steps:
       - uses: actions/checkout@v7
-      # The tag must name the version being built: v1.4.0 and v1.4.0-TEST1
-      # both match a 1.4.0 tree, v1.5.0 does not.
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      # The tag (minus a single leading 'v') must exactly match the full
+      # Cargo.toml version, including any prerelease suffix (e.g. v2.0.1-dev.1
+      # requires Cargo.toml version = "2.0.1-dev.1", never "2.0.1").
       - name: Check tag matches Cargo.toml version
+        id: tagcheck
         shell: bash
         env:
+          INPUT_TAG: ${{ inputs.tag }}
           REF: ${{ github.ref }}
         run: |
-          crate_version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
-          tag="${REF#refs/tags/}"
-          tag_version="${tag#v}"
-          tag_version="${tag_version%%-*}"
-          if [ -z "$crate_version" ] || [ "$tag_version" != "$crate_version" ]; then
-            echo "Version mismatch: ref=$REF tag=$tag tag version=$tag_version Cargo.toml version=$crate_version"
-            exit 1
-          fi
-          echo "Tag $tag matches Cargo.toml version $crate_version"
+          tag="${INPUT_TAG:-${REF#refs/tags/}}"
+          node scripts/release-helpers.mjs verify-tag-version "$tag"
       - run: npm ci
       # Same packages as scripts/setup-dev.sh installs on apt-based distros.
       - name: Install Linux build dependencies
@@ -88,21 +103,26 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: npm run tauri build -- -b dmg
 
-      # Every leg uploads to the same release. The first leg to arrive creates
-      # it (GET by tag, POST on 404); a leg that loses that race gets 422 and
-      # re-reads the release the other leg created.
+      # Every leg uploads to the same release. For semantic-release runs, the
+      # release already exists (GET returns 200) and each leg attaches assets.
+      # For manual tag pushes (e.g. initial stable v2.0.0), the first leg to
+      # arrive creates the release (POST on 404, with prerelease matching the
+      # SemVer tag) and a racing leg handles 422 by re-reading it.
       - name: Verify and upload to release
         shell: bash
         env:
           OS: ${{ matrix.os }}
           TARCH: ${{ matrix.tarch }}
-          REF: ${{ github.ref }}
+          TAG: ${{ steps.tagcheck.outputs.tag }}
+          VER: ${{ steps.tagcheck.outputs.version }}
+          PRERELEASE: ${{ steps.tagcheck.outputs.prerelease }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           API: https://api.github.com/repos/${{ github.repository }}
           UPLOAD: https://uploads.github.com/repos/${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${REF#refs/tags/}"
+          tag="$TAG"
+          ver="$VER"
           bundle=src-tauri/target/release/bundle
           archbundle="src-tauri/target/$TARCH/release"
           if [ -z "$TARCH" ]; then archbundle="src-tauri/target/release"; fi
@@ -139,8 +159,7 @@ jobs:
           esac
           printf 'Found: %s\n' "${artifacts[@]}"
 
-          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
-          # Release assets carry the OS and arch ("Google-Messages-1.6.0-linux-amd64.deb")
+          # Release assets carry the OS and arch ("Google-Messages-2.0.1-dev.1-linux-amd64.deb")
           # so the release page reads as a platform list; hyphens only, so no
           # GitHub space-to-dot mangling.
           target_name() {
@@ -169,10 +188,10 @@ jobs:
           }
           code=$(get_release)
           if [ "$code" = "404" ]; then
-            echo "No release for $tag yet, creating it"
+            echo "No release for $tag yet, creating it (prerelease=$PRERELEASE)"
             code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST \
               -H "$auth" -H 'Content-Type: application/json' \
-              -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"body\":\"\"}" \
+              -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"body\":\"\",\"prerelease\":$PRERELEASE}" \
               "$API/releases")
             # GitHub answers 422 (not 409) when the tag already has a release.
             if [ "$code" = "422" ] || [ "$code" = "409" ]; then
@@ -202,7 +221,7 @@ jobs:
             name=$(target_name "$f")
             # Re-upload safety: delete any existing asset with the same name,
             # so a re-run replaces packages instead of failing on a duplicate.
-            del_ids=$(curl -sS -H "$auth" "$API/releases/$id/assets" | python3 -c "import json,sys; asset_name=sys.argv[1]; print('\n'.join(str(a['id']) for a in json.load(sys.stdin) if a.get('name')==asset_name))" "$name")
+            del_ids=$(curl -sS -H "$auth" "$API/releases/$id/assets?per_page=100" | python3 -c "import json,sys; asset_name=sys.argv[1]; print('\n'.join(str(a['id']) for a in json.load(sys.stdin) if a.get('name')==asset_name))" "$name")
             for aid in $del_ids; do
               code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/assets/$aid")
               echo "Deleted stale asset id $aid (HTTP $code)"

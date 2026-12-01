@@ -1260,6 +1260,11 @@ fn is_newer_version(current: &str, candidate: &str) -> bool {
 }
 
 #[derive(Deserialize)]
+struct GitHubReleaseAsset {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: Option<String>,
     html_url: Option<String>,
@@ -1267,10 +1272,18 @@ struct GitHubRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+fn has_release_assets(assets: &[GitHubReleaseAsset]) -> bool {
+    assets
+        .iter()
+        .any(|asset| asset.name.as_deref().is_some_and(|n| !n.trim().is_empty()))
 }
 
 fn parse_github_release(raw: &GitHubRelease) -> Option<(ReleaseInfo, SemVer)> {
-    if raw.draft {
+    if raw.draft || !has_release_assets(&raw.assets) {
         return None;
     }
     let tag_name = raw.tag_name.as_deref()?.trim().to_string();
@@ -6393,7 +6406,7 @@ mod tests {
             "name": "v2.0.0",
             "draft": false,
             "prerelease": false,
-            "assets": []
+            "assets": [{"name": "Google-Messages-2.0.0-macos-aarch64.dmg"}]
         }"#;
         let info = parse_latest_release_json(canned).expect("valid release JSON parses");
         assert_eq!(info.tag_name, "v2.0.0");
@@ -6468,7 +6481,7 @@ mod tests {
                 if let Ok(n) = stream.read(&mut buf) {
                     req_text = String::from_utf8_lossy(&buf[..n]).to_string();
                 }
-                let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v9.9.9"}"#;
+                let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v9.9.9","assets":[{"name":"Google-Messages-9.9.9-macos-aarch64.dmg"}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -6569,14 +6582,14 @@ mod tests {
         // - prereleases v2.1.0-beta.2, v2.1.0-beta.10, v2.1.0-rc.1 (skipped on stable, compared numerically on prerelease)
         // - stable v2.0.0
         let canned = r#"[
-            {"tag_name":"v1.6.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v1.6.2","draft":false,"prerelease":false},
-            {"tag_name":"v3.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v3.0.0","draft":true,"prerelease":false},
-            {"tag_name":"snapshots","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/snapshots","draft":false,"prerelease":true},
-            {"tag_name":"v9.9.9","html_url":"http://insecure.example/release","draft":false,"prerelease":false},
-            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true},
-            {"tag_name":"v2.1.0-beta.10","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.10","draft":false,"prerelease":true},
-            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true},
-            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false}
+            {"tag_name":"v1.6.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v1.6.2","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v3.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v3.0.0","draft":true,"prerelease":false,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"snapshots","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/snapshots","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v9.9.9","html_url":"http://insecure.example/release","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.1.0-beta.10","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.10","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]}
         ]"#;
 
         // Stable skips all prereleases and picks the highest non-prerelease (v2.0.0).
@@ -6603,8 +6616,8 @@ mod tests {
 
         // When final v2.1.0 ships alongside v2.1.0-rc.1, Pre-release picks v2.1.0 (not prerelease).
         let with_final = r#"[
-            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true},
-            {"tag_name":"v2.1.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0","draft":false,"prerelease":false}
+            {"tag_name":"v2.1.0-rc.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-rc.1","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.1.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]}
         ]"#;
         let pre_final = parse_releases_json(with_final, UpdateChannel::Prerelease)
             .expect("valid JSON")
@@ -6615,7 +6628,7 @@ mod tests {
         // A release whose tag carries a prerelease suffix is treated as prerelease even if the
         // GitHub `prerelease` boolean is false.
         let untagged_pre = r#"[
-            {"tag_name":"v2.1.0-beta.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.1","draft":false,"prerelease":false}
+            {"tag_name":"v2.1.0-beta.1","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.1","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]}
         ]"#;
         assert_eq!(
             parse_releases_json(untagged_pre, UpdateChannel::Stable).expect("valid JSON"),
@@ -6638,8 +6651,8 @@ mod tests {
         use std::net::TcpListener;
 
         let body = r#"[
-            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true},
-            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false}
+            {"tag_name":"v2.1.0-beta.2","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.1.0-beta.2","draft":false,"prerelease":true,"assets":[{"name":"app.dmg"}]},
+            {"tag_name":"v2.0.0","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0","draft":false,"prerelease":false,"assets":[{"name":"app.dmg"}]}
         ]"#;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
@@ -6681,5 +6694,84 @@ mod tests {
         );
 
         let _ = handle.join();
+    }
+
+    #[test]
+    fn dev_prerelease_requires_assets_and_respects_semver_baseline() {
+        // SemVer constraint: 2.0.0-dev.1 sorts below stable 2.0.0 and must not
+        // offer an upgrade to a 2.0.0 installation; 2.0.1-dev.1 -> 2.0.1-dev.2 -> 2.0.1 do.
+        assert!(!is_newer_version("2.0.0", "2.0.0-dev.1"));
+        assert!(is_newer_version("2.0.0", "2.0.1-dev.1"));
+        assert!(is_newer_version("2.0.1-dev.1", "2.0.1-dev.2"));
+        assert!(is_newer_version("2.0.1-dev.2", "2.0.1"));
+        assert!(!is_newer_version("2.0.1", "2.0.1-dev.2"));
+
+        // Before release-packages uploads assets, semantic-release's newly created
+        // v2.0.1-dev.1 release has `"assets": []` and must NOT be selected yet.
+        let before_assets = r#"[
+            {
+                "tag_name": "v2.0.1-dev.1",
+                "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.1-dev.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "tag_name": "v2.0.0",
+                "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{"name": "Google-Messages-2.0.0-windows-x64-setup.exe"}]
+            }
+        ]"#;
+        let pre_before = parse_releases_json(before_assets, UpdateChannel::Prerelease)
+            .expect("valid JSON")
+            .expect("falls back to v2.0.0 which has assets");
+        assert_eq!(pre_before.version, "2.0.0");
+        assert!(!pre_before.prerelease);
+
+        // Once platform assets exist on v2.0.1-dev.1, Pre-release selects it with
+        // prerelease=true and its release download URL, while Stable still skips it.
+        let after_assets = r#"[
+            {
+                "tag_name": "v2.0.1-dev.1",
+                "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.1-dev.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{"name": "Google-Messages-2.0.1-dev.1-windows-x64-setup.exe"}]
+            },
+            {
+                "tag_name": "v2.0.0",
+                "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{"name": "Google-Messages-2.0.0-windows-x64-setup.exe"}]
+            }
+        ]"#;
+        let pre_after = parse_releases_json(after_assets, UpdateChannel::Prerelease)
+            .expect("valid JSON")
+            .expect("selects v2.0.1-dev.1 once assets exist");
+        assert_eq!(pre_after.version, "2.0.1-dev.1");
+        assert!(pre_after.prerelease);
+        assert_eq!(
+            pre_after.html_url,
+            "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.1-dev.1"
+        );
+
+        let stable_after = parse_releases_json(after_assets, UpdateChannel::Stable)
+            .expect("valid JSON")
+            .expect("stable keeps v2.0.0");
+        assert_eq!(stable_after.version, "2.0.0");
+        assert!(!stable_after.prerelease);
+
+        // Assetless latest stable release is also skipped until assets are attached.
+        let empty_latest = r#"{
+            "tag_name": "v2.0.1",
+            "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+        }"#;
+        assert_eq!(parse_latest_release_json(empty_latest), None);
     }
 }

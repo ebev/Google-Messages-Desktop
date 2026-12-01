@@ -167,6 +167,48 @@ Windows `.msi`/`.exe` bundles are built on Windows):
 
 Bundles land in `src-tauri/target/<target-triple>/release/bundle/`.
 
+## Releases
+
+Releases are automated on GitHub via `semantic-release` after the full CI gate
+(`script-tests`, `Rust (macos-latest)`, `Rust (ubuntu-latest)`, and
+`Rust (windows)`) succeeds on pushes to `main` or `dev`:
+
+- **`main`** — stable releases (`v2.0.0`, `v2.0.1`, `v2.1.0`, …).
+- **`dev`** — prereleases (`v2.0.1-dev.1`, `v2.0.1-dev.2`, …) built with full
+  platform packages (macOS `.dmg`, Windows x64/ARM64 NSIS `.exe`, Linux
+  `.deb`/`.rpm`). Users on the **Pre-release** update channel in Settings see
+  `-dev.N` updates once platform assets finish uploading. Test `dev` packages
+  before merging into `main` to cut a stable release.
+
+### Conventional Commits
+
+Release versions and notes are driven by
+[Conventional Commits](https://www.conventionalcommits.org/) (`preset: "conventionalcommits"`).
+Arbitrary prose commit subjects do **not** trigger a release:
+
+| Commit prefix / footer | Release bump | Example after `v2.0.0` (`dev` → `main`) |
+| --- | --- | --- |
+| `fix:` | Patch | `v2.0.1-dev.1` → `v2.0.1` |
+| `feat:` | Minor | `v2.1.0-dev.1` → `v2.1.0` |
+| `feat!:` / `fix!:` / `BREAKING CHANGE:` | Major | `v3.0.0-dev.1` → `v3.0.0` |
+| `docs:`, `chore:`, `refactor:`, `test:`, `ci:` | None | No release |
+
+### SemVer ordering & baseline safety gate
+
+- **SemVer prerelease ordering:** `v2.0.0-dev.1` sorts *below* stable `v2.0.0`,
+  so an installed `2.0.0` app will never offer `v2.0.0-dev.1` as an update.
+  Once `v2.0.0` is tagged, the next `dev` fix or feature naturally resolves to
+  `v2.0.1-dev.1` or `v2.1.0-dev.1`.
+- **First-release safety gate:** Automated `semantic-release` is gated on the
+  presence of the owner-authorized baseline tag `v2.0.0` in `HEAD` ancestry.
+  Until `v2.0.0` is tagged manually by the owner, `semantic-release` cleanly
+  no-ops on both `main` and `dev`.
+- **Rolling snapshots retired:** Automatic rolling publication to the
+  `snapshots` GitHub Release has been replaced by versioned `dev` prereleases.
+  The historical `snapshots` release is kept untouched; `build-artifacts.yml`
+  is manual (`workflow_dispatch`) only and uploads run-scoped Actions artifacts
+  without modifying any GitHub Release.
+
 ## Platform notes
 
 - **macOS / Linux** present a Safari user-agent; **Windows** keeps WebView2's

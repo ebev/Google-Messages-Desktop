@@ -379,13 +379,12 @@ test('__gmPopoverPausedUntil updates the footer pause state live', async (t) => 
     assert.equal(label(), 'Pause notifications');
 });
 
-test('Windows flyout puts Silence inside the footer action row with a visible label and no detached header control', async (t) => {
+test('Windows flyout puts Silence inside the footer action row as an icon-only control with dynamic accessible state', async (t) => {
     const p = await loadPopover({ os: 'windows' });
     t.after(p.close);
     const footer = p.document.querySelector('footer');
     const actions = footer.querySelector('.footer-actions');
     const pauseBtn = p.document.getElementById('pauseBtn');
-    const pauseLabel = pauseBtn.querySelector('.label');
     const choices = p.document.getElementById('pauseChoices');
 
     assert.equal(p.document.getElementById('pauseControl'), null, 'no detached pause container above a divider');
@@ -395,13 +394,19 @@ test('Windows flyout puts Silence inside the footer action row with a visible la
         ['openApp', 'pauseBtn', 'markAllBtn', 'settingsBtn', 'quitBtn'],
         'Windows footer row order is [open][silence][mark-all][settings][quit]',
     );
-    assert.ok(pauseBtn.querySelector('svg'), 'Silence control includes the bell icon');
-    assert.equal(pauseLabel.textContent, 'Silence');
-    assert.notEqual(
-        p.window.getComputedStyle(pauseLabel).display,
-        'none',
-        'Silence label is visible on Windows (not hidden by .win .menu-item .label)',
-    );
+    // Every Windows footer action button — including Silence — is icon-only (no visible inline label).
+    for (const btn of actions.children) {
+        assert.ok(btn.querySelector('svg'), `${btn.id} has an icon`);
+        const label = btn.querySelector('.label');
+        assert.ok(label, `${btn.id} retains semantic .label span`);
+        assert.equal(
+            p.window.getComputedStyle(label).display,
+            'none',
+            `${btn.id} inline label is hidden on Windows so all footer controls are icon-only`,
+        );
+    }
+    assert.equal(pauseBtn.title, 'Silence notifications');
+    assert.equal(pauseBtn.getAttribute('aria-label'), 'Silence notifications');
     assert.ok(choices.hidden);
 
     pauseBtn.click();
@@ -428,7 +433,7 @@ test('Windows flyout puts Silence inside the footer action row with a visible la
     assert.ok(choices.hidden);
 });
 
-test('Windows flyout shows "Silenced · until HH:MM" in the footer row when paused and clicking resumes', async (t) => {
+test('Windows flyout keeps Silence icon-only when paused while tooltip/aria-label communicate silenced and resume states', async (t) => {
     const until = futureLocalTimestamp(8, 30);
     const p = await loadPopover({ os: 'windows', notificationsPausedUntil: until });
     t.after(p.close);
@@ -439,8 +444,9 @@ test('Windows flyout shows "Silenced · until HH:MM" in the footer row when paus
 
     assert.equal(pauseBtn.parentElement, actions);
     assert.ok(pauseBtn.classList.contains('paused'));
-    assert.equal(pauseLabel.textContent, 'Silenced · until 08:30');
-    assert.notEqual(p.window.getComputedStyle(pauseLabel).display, 'none');
+    assert.equal(p.window.getComputedStyle(pauseLabel).display, 'none', 'Windows Silence remains icon-only when silenced');
+    assert.equal(pauseBtn.title, 'Silenced · until 08:30 (click to resume)');
+    assert.equal(pauseBtn.getAttribute('aria-label'), 'Silenced · until 08:30. Click to resume');
     assert.ok(choices.hidden);
 
     pauseBtn.click();
@@ -452,19 +458,24 @@ test('Windows flyout shows "Silenced · until HH:MM" in the footer row when paus
     assert.ok(choices.hidden);
 
     p.window.__gmPopoverPausedUntil(futureLocalTimestamp(14, 5));
-    assert.equal(pauseLabel.textContent, 'Silenced · until 14:05');
+    assert.equal(p.window.getComputedStyle(pauseLabel).display, 'none');
+    assert.equal(pauseBtn.title, 'Silenced · until 14:05 (click to resume)');
+    assert.equal(pauseBtn.getAttribute('aria-label'), 'Silenced · until 14:05. Click to resume');
 
     p.window.__gmPopoverPausedUntil(Math.floor(Date.now() / 1000) - 60);
-    assert.equal(pauseLabel.textContent, 'Silence');
+    assert.equal(p.window.getComputedStyle(pauseLabel).display, 'none');
+    assert.equal(pauseBtn.title, 'Silence notifications');
+    assert.equal(pauseBtn.getAttribute('aria-label'), 'Silence notifications');
     assert.ok(!pauseBtn.classList.contains('paused'));
 });
 
-test('macOS menu-bar panel keeps pause as a footer menu item above the other actions', async (t) => {
+test('macOS menu-bar panel keeps pause as a textual footer menu item above the other actions', async (t) => {
     const p = await loadPopover({ os: 'macos' });
     t.after(p.close);
     const footer = p.document.querySelector('footer');
     const pauseControl = p.document.getElementById('pauseControl');
     const pauseBtn = p.document.getElementById('pauseBtn');
+    const pauseLabel = pauseBtn.querySelector('.label');
     const choices = p.document.getElementById('pauseChoices');
     const actions = footer.querySelector('.footer-actions');
 
@@ -477,8 +488,17 @@ test('macOS menu-bar panel keeps pause as a footer menu item above the other act
         [...actions.children].map((el) => el.id),
         ['openApp', 'markAllBtn', 'settingsBtn', 'quitBtn'],
     );
-    assert.equal(pauseBtn.querySelector('.label').textContent, 'Pause notifications');
+    assert.equal(pauseLabel.textContent, 'Pause notifications');
+    assert.notEqual(
+        p.window.getComputedStyle(pauseLabel).display,
+        'none',
+        'macOS keeps the textual pause menu item label visible',
+    );
     assert.equal(p.document.getElementById('openApp').querySelector('.label').textContent, 'Open window');
+
+    p.window.__gmPopoverPausedUntil(futureLocalTimestamp(9, 15));
+    assert.equal(pauseLabel.textContent, 'Notifications paused · until 09:15');
+    assert.notEqual(p.window.getComputedStyle(pauseLabel).display, 'none');
 });
 
 test('Open window control exists in the footer row in both LOOKs and sends "show"', async (t) => {
