@@ -2843,8 +2843,7 @@ fn export_diagnostics(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create app data directory: {e}"))?;
     let path = dir.join(DIAGNOSTICS_FILENAME);
-    std::fs::write(&path, json)
-        .map_err(|e| format!("failed to write diagnostics file: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("failed to write diagnostics file: {e}"))?;
     use tauri_plugin_opener::OpenerExt;
     let _ = app.opener().reveal_item_in_dir(&path);
     Ok(path.display().to_string())
@@ -4579,7 +4578,9 @@ mod tests {
         // the exported public issue-report JSON.
         let settings = Settings {
             start_in_tray: true,
-            start_url: Some("https://corp.internal.example/messages?token=secret-token-xyz".to_string()),
+            start_url: Some(
+                "https://corp.internal.example/messages?token=secret-token-xyz".to_string(),
+            ),
             show_notifications: true,
             background_keep_alive: false,
             theme: Some("dark".to_string()),
