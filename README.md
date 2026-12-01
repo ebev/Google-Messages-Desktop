@@ -32,6 +32,11 @@ native-feeling, and complete as a desktop citizen.
   file manager) with version, OS, non-identifying settings, recent connection
   transitions, bounded diagnostic log lines, and session counts — never
   messages, contacts, phone numbers, tokens, or user-identifying paths
+- **Update check** in Settings: checks `api.github.com` once on launch (and on
+  demand via **Check for updates**) to see if a newer GitHub release exists
+  and opens its release page via **Download** (no in-place install while
+  builds are ad-hoc signed; sends no identifiers beyond standard HTTP client
+  headers and can be turned off with **Check for updates automatically**)
 - Closes to tray instead of quitting (hiding the macOS Dock icon and
   Windows/Linux taskbar presence while in the tray); single-instance enforced;
   window size, position, and maximized state remembered across launches

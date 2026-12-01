@@ -33,6 +33,8 @@
     "allow-press-enter-key",
     "allow-log-page-diagnostic",
     "allow-export-diagnostics",
+    "allow-get-update-status",
+    "allow-check-for-updates",
     "allow-set-recent-conversations",
     "allow-set-connection-state",
     "allow-get-popover-state",

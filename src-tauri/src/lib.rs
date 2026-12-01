@@ -112,6 +112,16 @@ const MAX_DIAGNOSTIC_LOG: usize = 50;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 300;
 const DIAGNOSTICS_FILENAME: &str = "diagnostics.json";
 
+// Update check against the GitHub Releases API (check-only; no auto-download
+// or in-place install while builds are ad-hoc signed).
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/latest";
+const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(3);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RELEASE_RESPONSE_BYTES: u64 = 256 * 1024;
+const UPDATE_CHECK_USER_AGENT: &str =
+    concat!("Google-Messages-Desktop/", env!("CARGO_PKG_VERSION"));
+
 // What a Windows toast reports back when it is clicked: `launch` for the body,
 // and each button's `arguments`. The reply text arrives under the input's id.
 #[cfg(any(windows, test))]
@@ -179,6 +189,11 @@ static ZOOM_PERCENT: AtomicU32 = AtomicU32::new(100);
 static SHOW_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
 static BACKGROUND_KEEP_ALIVE: AtomicBool = AtomicBool::new(true);
 static TRAY_POPOVER: AtomicBool = AtomicBool::new(true);
+static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+// Ensures the automatic startup update check runs at most once per app launch.
+static STARTUP_UPDATE_CHECK_DONE: AtomicBool = AtomicBool::new(false);
+// In-memory cache of the most recent successful update check result.
+static LAST_UPDATE_CHECK: Mutex<Option<UpdateStatus>> = Mutex::new(None);
 // Unix-epoch seconds until which message notifications are paused (mirrored
 // from Settings::paused_until); None = not paused.
 static NOTIFICATIONS_PAUSED_UNTIL: Mutex<Option<i64>> = Mutex::new(None);
@@ -337,6 +352,8 @@ struct Settings {
     launch_at_login: bool,
     /// Unix-epoch seconds until which message notifications are paused; None = not paused.
     paused_until: Option<i64>,
+    /// When true, checks GitHub Releases once on startup for a newer version.
+    check_updates: bool,
 }
 
 impl Default for Settings {
@@ -355,8 +372,26 @@ impl Default for Settings {
             main_window_size: None,
             launch_at_login: false,
             paused_until: None,
+            check_updates: true,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseInfo {
+    tag_name: String,
+    version: String,
+    html_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UpdateStatus {
+    current_version: String,
+    /// One of: "unchecked", "up_to_date", "update_available", or "error".
+    status: String,
+    latest_version: Option<String>,
+    release_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -995,8 +1030,176 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
     SHOW_NOTIFICATIONS.store(settings.show_notifications, Ordering::Relaxed);
     BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
     TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
+    CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
     set_paused_until_state(settings.paused_until);
     sync_os_keep_alive(app);
+}
+
+// =============================================================================
+// Update check (check-only; opens GitHub Releases page via opener plugin)
+// =============================================================================
+
+fn strip_version_prefix(version: &str) -> &str {
+    let trimmed = version.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+// Parses a semver-ish string (e.g. "v2.0.0", "1.6.1", "v2.1.0-rc.1") into
+// numeric components, stripping a single leading v/V and ignoring any
+// pre-release ("-...") or build ("+...") suffix.
+fn parse_version_components(version: &str) -> Option<Vec<u64>> {
+    let stripped = strip_version_prefix(version);
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in core.split('.') {
+        if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(segment.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+// Returns true only when `candidate` is strictly newer than `current` by
+// numeric component comparison (missing trailing components compare as 0).
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let (Some(cur), Some(cand)) = (
+        parse_version_components(current),
+        parse_version_components(candidate),
+    ) else {
+        return false;
+    };
+    let len = cur.len().max(cand.len());
+    for i in 0..len {
+        let a = cur.get(i).copied().unwrap_or(0);
+        let b = cand.get(i).copied().unwrap_or(0);
+        if b != a {
+            return b > a;
+        }
+    }
+    false
+}
+
+#[derive(Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: Option<String>,
+    html_url: Option<String>,
+}
+
+fn parse_latest_release_json(body: &str) -> Option<ReleaseInfo> {
+    let parsed: GitHubLatestRelease = serde_json::from_str(body).ok()?;
+    let tag_name = parsed.tag_name?.trim().to_string();
+    // Reject non-version tags (e.g. rolling "snapshots").
+    parse_version_components(&tag_name)?;
+    let version = strip_version_prefix(&tag_name).to_string();
+    let html_url = parsed.html_url?.trim().to_string();
+    let validated_url = html_url
+        .parse::<tauri::Url>()
+        .ok()
+        .filter(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()))?;
+    Some(ReleaseInfo {
+        tag_name,
+        version,
+        html_url: validated_url.to_string(),
+    })
+}
+
+fn fetch_latest_release_from(url: &str) -> Result<ReleaseInfo, String> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(UPDATE_CHECK_TIMEOUT))
+        .user_agent(UPDATE_CHECK_USER_AGENT)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut response = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("http error: {e}"))?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RELEASE_RESPONSE_BYTES)
+        .read_to_string()
+        .map_err(|e| format!("read error: {e}"))?;
+    parse_latest_release_json(&body).ok_or_else(|| "unrecognized release response".to_string())
+}
+
+// Performs an update check against `url` comparing against `current_version`.
+// Never fails the app on network or parse errors: logs a diagnostic line and
+// returns None.
+fn check_update_against(url: &str, current_version: &str) -> Option<UpdateStatus> {
+    match fetch_latest_release_from(url) {
+        Ok(info) => {
+            if is_newer_version(current_version, &info.version) {
+                Some(UpdateStatus {
+                    current_version: current_version.to_string(),
+                    status: "update_available".to_string(),
+                    latest_version: Some(info.version),
+                    release_url: Some(info.html_url),
+                })
+            } else {
+                Some(UpdateStatus {
+                    current_version: current_version.to_string(),
+                    status: "up_to_date".to_string(),
+                    latest_version: Some(info.version),
+                    release_url: None,
+                })
+            }
+        }
+        Err(err) => {
+            ipc_log!("update check failed: {err}");
+            record_diagnostic_line(&format!("update check failed: {err}"));
+            None
+        }
+    }
+}
+
+fn cached_update_status() -> UpdateStatus {
+    if let Ok(guard) = LAST_UPDATE_CHECK.lock() {
+        if let Some(status) = guard.as_ref() {
+            return status.clone();
+        }
+    }
+    UpdateStatus {
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        status: "unchecked".to_string(),
+        latest_version: None,
+        release_url: None,
+    }
+}
+
+// Fire-and-forget startup update check, delayed a few seconds after launch.
+// Throttled to at most one automatic check per app launch, and skipped when
+// the user disables automatic update checks in Settings.
+fn start_startup_update_check() {
+    if !CHECK_UPDATES.load(Ordering::Relaxed) {
+        return;
+    }
+    if STARTUP_UPDATE_CHECK_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(UPDATE_CHECK_STARTUP_DELAY);
+        if !CHECK_UPDATES.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(status) = check_update_against(LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION")) {
+            if status.status == "update_available" {
+                if let Some(ver) = status.latest_version.as_deref() {
+                    record_diagnostic_line(&format!("update available: v{ver}"));
+                }
+            }
+            if let Ok(mut guard) = LAST_UPDATE_CHECK.lock() {
+                *guard = Some(status);
+            }
+        }
+    });
 }
 
 // =============================================================================
@@ -2849,6 +3052,46 @@ fn export_diagnostics(
     Ok(path.display().to_string())
 }
 
+// Returns the cached in-memory update check status without making a network
+// request (restricted to the Settings window).
+#[tauri::command]
+fn get_update_status(window: tauri::WebviewWindow) -> Result<UpdateStatus, String> {
+    if window.label() != SETTINGS_WINDOW {
+        return Err("update status is only available from Settings".to_string());
+    }
+    ipc_log!("get_update_status invoked");
+    Ok(cached_update_status())
+}
+
+// Performs an on-demand update check from Settings against GitHub Releases,
+// updating the in-memory cache on success. Never fails the app on network
+// errors; returns status "error" quietly instead.
+#[tauri::command]
+async fn check_for_updates(window: tauri::WebviewWindow) -> Result<UpdateStatus, String> {
+    if window.label() != SETTINGS_WINDOW {
+        return Err("update checks are only available from Settings".to_string());
+    }
+    ipc_log!("check_for_updates invoked");
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        check_update_against(LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(status) = result {
+        if let Ok(mut guard) = LAST_UPDATE_CHECK.lock() {
+            *guard = Some(status.clone());
+        }
+        return Ok(status);
+    }
+    Ok(UpdateStatus {
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        status: "error".to_string(),
+        latest_version: None,
+        release_url: None,
+    })
+}
+
 #[tauri::command]
 fn prompt_takeover_session(app: tauri::AppHandle) {
     ipc_log!("prompt_takeover_session invoked");
@@ -3126,6 +3369,7 @@ pub fn run() {
             SHOW_NOTIFICATIONS.store(settings.show_notifications, Ordering::Relaxed);
             BACKGROUND_KEEP_ALIVE.store(settings.background_keep_alive, Ordering::Relaxed);
             TRAY_POPOVER.store(settings.tray_popover, Ordering::Relaxed);
+            CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
             set_paused_until_state(settings.paused_until);
             #[cfg(target_os = "macos")]
             macos_native::init_notifications(&handle);
@@ -3151,6 +3395,7 @@ pub fn run() {
                 let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             start_background_listener(handle);
+            start_startup_update_check();
             Ok(())
         })
         // Close the main window to tray instead of quitting; other windows
@@ -3188,6 +3433,8 @@ pub fn run() {
             press_enter_key,
             log_page_diagnostic,
             export_diagnostics,
+            get_update_status,
+            check_for_updates,
             set_recent_conversations,
             set_connection_state,
             get_popover_state,
@@ -4595,6 +4842,7 @@ mod tests {
             }),
             launch_at_login: true,
             paused_until: Some(2_000_000_000),
+            check_updates: true,
         };
         let synthetic_conversations = [RecentConversation {
             title: "Alice SecretName".to_string(),
@@ -4759,5 +5007,156 @@ mod tests {
             Some("Alpine Linux 3.20")
         );
         assert_eq!(parse_os_release(""), None);
+    }
+
+    #[test]
+    fn update_version_compare_handles_older_equal_newer_v_prefix_and_prerelease() {
+        // Older -> false
+        assert!(!is_newer_version("2.0.0", "1.6.1"));
+        assert!(!is_newer_version("2.0.0", "v1.9.9"));
+        assert!(!is_newer_version("1.10.0", "v1.9.9"));
+
+        // Equal -> false
+        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("2.0.0", "v2.0.0"));
+        assert!(!is_newer_version("2.0.0", "V2.0.0"));
+        assert!(!is_newer_version("2.0.0", "v2.0"));
+
+        // Strictly newer -> true
+        assert!(is_newer_version("1.6.1", "2.0.0"));
+        assert!(is_newer_version("1.6.1", "v2.0.0"));
+        assert!(is_newer_version("1.9.9", "v1.10.0"));
+        assert!(is_newer_version("2.0.0", "v2.0.1"));
+        assert!(is_newer_version("2.0", "v2.0.1"));
+
+        // Pre-release / build metadata suffixes ignored for numeric compare
+        assert!(!is_newer_version("2.0.0", "v2.0.0-rc.1"));
+        assert!(!is_newer_version("2.0.0-beta.1", "v2.0.0"));
+        assert!(is_newer_version("1.6.1", "v2.0.0-rc.1"));
+        assert!(is_newer_version("2.0.0", "v2.1.0-alpha.2+build.9"));
+
+        // Non-version tags rejected cleanly
+        assert!(!is_newer_version("1.6.1", "snapshots"));
+        assert!(!is_newer_version("1.6.1", ""));
+        assert!(!is_newer_version("1.6.1", "v"));
+        assert!(!is_newer_version("1.6.1", "vv2.0.0"));
+    }
+
+    #[test]
+    fn update_release_json_parser_extracts_tag_name_and_html_url() {
+        let canned = r#"{
+            "url": "https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/12345",
+            "html_url": "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0",
+            "tag_name": "v2.0.0",
+            "name": "v2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+        }"#;
+        let info = parse_latest_release_json(canned).expect("valid release JSON parses");
+        assert_eq!(info.tag_name, "v2.0.0");
+        assert_eq!(info.version, "2.0.0");
+        assert_eq!(
+            info.html_url,
+            "https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.0.0"
+        );
+
+        // Non-version tag is ignored
+        let rolling = r#"{"tag_name":"snapshots","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/snapshots"}"#;
+        assert_eq!(parse_latest_release_json(rolling), None);
+
+        // Non-HTTPS release URL is rejected
+        let insecure = r#"{"tag_name":"v2.0.0","html_url":"javascript:alert(1)"}"#;
+        assert_eq!(parse_latest_release_json(insecure), None);
+        let http_only = r#"{"tag_name":"v2.0.0","html_url":"http://example.com/release"}"#;
+        assert_eq!(parse_latest_release_json(http_only), None);
+
+        // Missing or malformed JSON returns None
+        assert_eq!(parse_latest_release_json("{}"), None);
+        assert_eq!(parse_latest_release_json("not json"), None);
+    }
+
+    #[test]
+    fn update_check_network_failure_is_a_silent_noop_and_canned_server_detects_newer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Connection refused (closed port): silent no-op, returns None, logs diagnostic.
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dead_url = format!("http://127.0.0.1:{closed_port}/releases/latest");
+        assert_eq!(check_update_against(&dead_url, "1.6.1"), None);
+        let has_diag = DIAGNOSTIC_LOG
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.line.contains("update check failed"));
+        assert!(has_diag, "network failure logs a diagnostic line");
+
+        // 2. HTTP 500 server error: silent no-op, returns None.
+        let err_listener = TcpListener::bind("127.0.0.1:0").expect("bind err server");
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = err_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let err_url = format!("http://127.0.0.1:{err_port}/releases/latest");
+        assert_eq!(check_update_against(&err_url, "1.6.1"), None);
+        let _ = err_handle.join();
+
+        // 3. Canned 200 OK with a fabricated newer tag: returns update_available + User-Agent sent.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok server");
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_handle = std::thread::spawn(move || {
+            let mut req_text = String::new();
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                }
+                let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/ebev/Google-Messages-Desktop/releases/tag/v9.9.9"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            req_text
+        });
+        let ok_url = format!("http://127.0.0.1:{ok_port}/releases/latest");
+        let status = check_update_against(&ok_url, "1.6.1").expect("newer tag detected");
+        assert_eq!(status.current_version, "1.6.1");
+        assert_eq!(status.status, "update_available");
+        assert_eq!(status.latest_version.as_deref(), Some("9.9.9"));
+        assert_eq!(
+            status.release_url.as_deref(),
+            Some("https://github.com/ebev/Google-Messages-Desktop/releases/tag/v9.9.9")
+        );
+        let captured_req = ok_handle.join().unwrap().to_ascii_lowercase();
+        assert!(
+            captured_req.contains("user-agent: google-messages-desktop/"),
+            "request must send a User-Agent header; got:\n{captured_req}"
+        );
+    }
+
+    #[test]
+    fn settings_check_updates_defaults_to_true_and_round_trips() {
+        let older: Settings = serde_json::from_str("{}").expect("empty settings loads");
+        assert!(older.check_updates, "check_updates defaults to true");
+
+        let disabled = Settings {
+            check_updates: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&disabled).expect("serializes");
+        let loaded: Settings = serde_json::from_str(&json).expect("deserializes");
+        assert!(!loaded.check_updates);
     }
 }

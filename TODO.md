@@ -1,5 +1,40 @@
 # TODO
 
+## v2.0 — Update check (check-only; release-page link)
+
+- [x] **Check-only implementation:** queries
+  `GET https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/latest`
+  (unauthenticated, with `User-Agent: Google-Messages-Desktop/<version>`) via
+  `ureq` (`rustls` + `ring` + `webpki-roots`; no system OpenSSL or CMake build
+  dependencies). Strips leading `v`, parses numeric semver components (ignoring
+  pre-release/build suffixes), and flags only strictly newer versions. Network
+  or parse failures are silent no-ops (diagnostic line only).
+- [x] **Timing, cache, and privacy:** runs at most once per app launch in a
+  fire-and-forget thread 3 seconds after startup (gated by `check_updates: bool`
+  in `settings.json`, serde default `true`) and on demand from Settings via
+  `check_for_updates` (`get_update_status` reads the in-memory cache without
+  hitting the network). This is the app's first outbound request outside the
+  Messages page itself: it contacts `api.github.com` only, sends no identifiers
+  beyond standard HTTP headers, and can be turned off in Settings.
+- [x] **Settings UI:** new **Updates** section displays current version,
+  **Check for updates**, status text ("You're up to date" / "Update available:
+  vX.Y.Z"), **Download** button (opens `html_url` via `open_external` /
+  `tauri-plugin-opener`), and the **Check for updates automatically** toggle.
+  Not surfaced in the tray popover footer in this batch.
+- [ ] **Future — True in-place auto-updater (blocked on signing):** the app is
+  currently ad-hoc signed (`signingIdentity: "-"` on macOS; unsigned NSIS on
+  Windows). Adopting Tauri's in-place auto-updater (`tauri-plugin-updater`)
+  requires a signed identity chain (Developer ID / notarization on macOS,
+  Authenticode on Windows, and signed update manifests/keys) and stays out of
+  scope until the signing decision is made.
+- [ ] **Device checks:**
+  - Open **Settings** → **Updates** → current version is displayed (e.g.
+    `v2.0.0` once bumped) and **Check for updates automatically** is enabled.
+  - Click **Check for updates** against the real repo → reports `"You're up to
+    date"` when running the latest released version.
+  - Canned test with a fabricated newer tag shows `"Update available: vX.Y.Z"`
+    and the **Download** button, which opens the release page.
+
 ## v2.0 — Diagnostics export ("Save diagnostics…" for public issue reports)
 
 - [x] **UI & save flow:** Settings (`frontend/settings.html`) has a

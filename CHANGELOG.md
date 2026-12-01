@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Update check in Settings (check-only, with release-page link):** Settings
+  now includes an **Updates** section showing the current version, a **Check
+  for updates** button, status text ("You're up to date" or "Update available:
+  vX.Y.Z" with a **Download** button that opens the GitHub release page via
+  the OS browser), and a **Check for updates automatically** toggle (default
+  on, stored as `check_updates` in `settings.json`). When enabled, the app
+  checks `https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/latest`
+  once shortly after launch (unauthenticated; sends no identifiers beyond
+  standard HTTP client headers including a `User-Agent`), caches the answer in
+  memory only, and stays quiet on network errors (logging a diagnostic line
+  only). No downloading or in-place installation is performed yet — true
+  auto-update requires a signed identity chain (ad-hoc signed builds cannot
+  use the Tauri updater).
 - **"Save diagnostics…" in Settings for issue reports:** Settings now includes
   a **Diagnostics** section with a **Save diagnostics…** button that writes
   `diagnostics.json` into the app data directory (next to `takeover-dump.json`)

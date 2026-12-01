@@ -22,6 +22,10 @@ serde_json = "1"
 # carry no page activation, so the page cannot do it. Text only (no image
 # support, which would pull in the `image` crate).
 arboard = { version = "3", default-features = false }
+# Update check against the GitHub Releases API (unauthenticated HTTPS GET).
+# Synchronous HTTP via rustls + ring + webpki-roots (no system OpenSSL or CMake
+# needed across macOS, Windows, Linux, or cross-compile CI).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # macOS-only: native NSUserNotificationCenter click/action handling and
 # NSProcessInfo App Nap activity control for reliable background operation.

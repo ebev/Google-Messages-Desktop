@@ -525,6 +525,33 @@
         display: none;
       }
 
+      .update-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+
+      .update-status {
+        margin-top: 4px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .update-status.available {
+        color: var(--accent);
+        font-weight: 500;
+      }
+
+      .update-status.ok {
+        color: var(--success);
+      }
+
+      .update-status[hidden],
+      .btn[hidden] {
+        display: none;
+      }
+
       .btn.primary {
         background: var(--accent);
         border-color: var(--accent);
@@ -693,11 +720,79 @@
       // The version comes from the app itself, so it never needs editing here.
       async function showVersion() {
         try {
-          els.appVersion.textContent = 'v' + (await invoke('plugin:app|version'));
+          const version = 'v' + (await invoke('plugin:app|version'));
+          els.appVersion.textContent = version;
           els.appVersion.hidden = false;
+          if (els.updateCurrentVersion) {
+            els.updateCurrentVersion.textContent = 'Current version: ' + version;
+          }
         } catch (e) {
           console.error('Failed to read app version:', e);
         }
+      }
+
+      function renderUpdateStatus(result) {
+        const info = result || {};
+        if (info.currentVersion && els.updateCurrentVersion) {
+          els.updateCurrentVersion.textContent = 'Current version: v' + info.currentVersion;
+        }
+        updateReleaseUrl = null;
+        if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = true;
+        if (!els.updateStatus) return;
+
+        if (info.status === 'update_available' && info.latestVersion) {
+          els.updateStatus.textContent = 'Update available: v' + info.latestVersion;
+          els.updateStatus.className = 'update-status available';
+          els.updateStatus.hidden = false;
+          if (typeof info.releaseUrl === 'string' && info.releaseUrl.startsWith('https://')) {
+            updateReleaseUrl = info.releaseUrl;
+            if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = false;
+          }
+        } else if (info.status === 'up_to_date') {
+          els.updateStatus.textContent = "You're up to date";
+          els.updateStatus.className = 'update-status ok';
+          els.updateStatus.hidden = false;
+        } else if (info.status === 'error') {
+          els.updateStatus.textContent = "Couldn't check for updates";
+          els.updateStatus.className = 'update-status';
+          els.updateStatus.hidden = false;
+        } else {
+          els.updateStatus.textContent = '';
+          els.updateStatus.className = 'update-status';
+          els.updateStatus.hidden = true;
+        }
+      }
+
+      async function loadUpdateStatus() {
+        try {
+          renderUpdateStatus(await invoke('get_update_status'));
+        } catch (e) {
+          console.error('Failed to read update status:', e);
+        }
+      }
+
+      async function checkForUpdates() {
+        els.checkUpdatesBtn.disabled = true;
+        if (els.updateStatus) {
+          els.updateStatus.textContent = 'Checking for updates…';
+          els.updateStatus.className = 'update-status';
+          els.updateStatus.hidden = false;
+        }
+        try {
+          renderUpdateStatus(await invoke('check_for_updates'));
+        } catch (e) {
+          console.error('Failed to check for updates:', e);
+          renderUpdateStatus({ status: 'error' });
+        } finally {
+          els.checkUpdatesBtn.disabled = false;
+        }
+      }
+
+      function downloadUpdate() {
+        if (!updateReleaseUrl) return;
+        invoke('open_external', { url: updateReleaseUrl }).catch((e) => {
+          console.error('Failed to open release page:', e);
+        });
       }
 
       async function load() {
@@ -774,7 +869,7 @@
       }
 
       function init() {
-        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'saveDiagnosticsBtn', 'diagnosticsResult', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
+        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'saveDiagnosticsBtn', 'diagnosticsResult', 'updateCurrentVersion', 'updateStatus', 'checkUpdatesBtn', 'downloadUpdateBtn', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
           els[id] = document.getElementById(id);
         });
         els.themeButtons = document.querySelectorAll('.seg-btn[data-theme-val]');
@@ -826,12 +921,15 @@
           save();
         });
         els.saveDiagnosticsBtn.addEventListener('click', saveDiagnostics);
+        els.checkUpdatesBtn.addEventListener('click', checkForUpdates);
+        els.downloadUpdateBtn.addEventListener('click', downloadUpdate);
         els.saveBtn.addEventListener('click', save);
         els.closeBtn.addEventListener('click', closeWindow);
         document.addEventListener('keydown', handleKeydown);
 
         load();
         showVersion();
+        loadUpdateStatus();
       }
 
       // --- State ---
@@ -842,6 +940,7 @@
         ['trayPopover', 'tray_popover', true],
         ['showNotifications', 'show_notifications', true],
         ['backgroundKeepAlive', 'background_keep_alive', true],
+        ['checkUpdates', 'check_updates', true],
       ];
       const root = document.documentElement;
       const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -866,6 +965,7 @@
         '✅', '❌', '⏰', '📞', '🚗', '🏠', '☕', '🍻',
       ];
       let statusTimer = null;
+      let updateReleaseUrl = null;
 
       // --- Startup ---
       applyScheme();
@@ -1056,6 +1156,49 @@
               <input id="startUrl" type="text" placeholder="https://messages.google.com/web/" spellcheck="false" />
               <button type="button" id="resetUrlBtn" class="reset-btn" title="Reset to default URL">Default</button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Updates -->
+      <div class="section">
+        <div class="section-title">Updates</div>
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-icon icon-blue" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z" />
+                </svg>
+              </div>
+              <div class="row-text">
+                <div class="setting-title">App updates</div>
+                <div id="updateCurrentVersion" class="setting-desc"></div>
+                <div id="updateStatus" class="update-status" hidden></div>
+              </div>
+            </div>
+            <div class="update-actions">
+              <button type="button" id="downloadUpdateBtn" class="btn primary" hidden>Download</button>
+              <button type="button" id="checkUpdatesBtn" class="btn">Check for updates</button>
+            </div>
+          </div>
+
+          <div class="row interactive" data-toggle-for="checkUpdates">
+            <div class="row-left">
+              <div class="row-icon icon-slate" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z" />
+                </svg>
+              </div>
+              <div class="row-text">
+                <div class="setting-title">Check for updates automatically</div>
+                <div class="setting-desc">Contacts api.github.com once on launch to check for new releases. Sends no identifiers beyond standard HTTP headers.</div>
+              </div>
+            </div>
+            <label class="switch">
+              <input id="checkUpdates" type="checkbox" />
+              <span class="slider"></span>
+            </label>
           </div>
         </div>
       </div>

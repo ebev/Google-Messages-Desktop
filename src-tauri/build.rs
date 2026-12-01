@@ -42,6 +42,8 @@ fn main() {
             "press_enter_key",
             "log_page_diagnostic",
             "export_diagnostics",
+            "get_update_status",
+            "check_for_updates",
             "set_recent_conversations",
             "set_connection_state",
             "get_popover_state",
