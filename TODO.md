@@ -113,6 +113,91 @@
   - Pause **Until tomorrow** → restart the app → pause remains active in the
     footer and continues suppressing message notifications until local 08:00.
 
+## v2.0 — macOS notifications on the UserNotifications framework
+
+Goal: drop the deprecated `NSUserNotification` API, whose single visible slot
+forced Copy code to displace the reply field and pushed the quick-action
+emoji and Mark as Read into the "Show ▾" menu. `UNUserNotificationCenter`
+categories carry several actions plus a text-input action, so every button
+can be visible at once.
+
+- [x] **Framework plumbing (`macos_native` in `lib.rs`):**
+  `UNUserNotificationCenter::currentNotificationCenter()`; delegate set at
+  startup and kept in a static (the center holds it weakly); permission
+  requested with `.alert | .sound` (no badges — the app draws its own) when
+  "Show desktop notifications" is on, at startup or when the setting is turned
+  on later; a refusal is logged once and notifications are dropped until the
+  user allows them in System Settings. Delivery is
+  `UNMutableNotificationContent` + `UNNotificationRequest` with our
+  notification id as the identifier, so re-sending an id replaces the toast;
+  close is `removeDeliveredNotificationsWithIdentifiers` (plus the pending
+  list); clear removes the message ids from `DELIVERED_NOTIFS` (now a set of
+  ids) and also enumerates the center's delivered notifications, so
+  leftovers from an earlier run go too, while the takeover alert stays.
+- [x] **Categories, registered once at startup and again whenever Settings
+  are saved** (the quick-action emoji is part of a button title):
+  `gm_conversation` = Reply (text input) · Send 👍 · Mark as Read;
+  `gm_conversation_code` = Copy code · Reply · Send 👍 · Mark as Read;
+  `gm_plain` = no buttons; `gm_plain_code` = Copy code; `gm_takeover` =
+  Switch Here (foreground) · No. Action ids keep the `gm-quick:<emoji>` /
+  `gm-read` pattern, plus `gm-reply`, `gm-copycode`, `gm-switch`, `gm-no`.
+  The code for Copy code travels in the notification's `userInfo`
+  (`gm-code`), put there from `verification_code` at delivery and read back
+  on the press, so builder and press cannot disagree and a press on a
+  notification left from an earlier run still copies.
+- [x] **Pure layer, unit-tested on Linux** (`cfg(any(target_os = "macos",
+  test))`): `mac_notification_layout(kind, body) → {category, code}`,
+  `mac_category_actions(category, quick_action)`, `mac_response(action,
+  user_text, code) → Click | Action(NotificationAction) | Nothing`.
+  Replaces `MacNotificationButtons` / `mac_copy_code` /
+  `mac_action_button_action` and their one-slot tests.
+- [x] **Threading:** delegate callbacks arrive on the framework's queue. The
+  delegate is `AnyThread`; `didReceiveNotificationResponse` reads id, title,
+  code, action id and reply text there, then runs the routing
+  (`handle_notification_click` / `handle_notification_action`) through
+  `run_on_main_thread`. `willPresentNotification` answers Banner | List |
+  Sound so a notification shows while the app is frontmost, as before.
+- [x] **Dependencies:** `objc2-user-notifications` 0.3 (already in
+  `Cargo.lock` via `objc2-ui-kit`; default features off, the UN* features we
+  use plus `block2`) and `block2` 0.6 (already in the lock) added as direct
+  macOS deps. `mac-notification-sys` and the `NSUserNotification` /
+  `NSAttributedString` features of `objc2-foundation` removed; `NSBundle`,
+  `NSDictionary`, `NSError`, `NSSet` added. No new crate versions.
+- [x] **Leftovers, deliberately:** nothing of `NSUserNotification` is kept
+  (no `#[allow(deprecated)]` remains in `lib.rs`). `mac-notification-sys`
+  still appears in `Cargo.lock` only as notify-rust's own macOS dependency.
+  `Alert` presentation option (deprecated, pre-macOS 11) is not passed, so
+  on macOS 10.14/10.15 a notification arriving while the app is frontmost
+  is not shown as a banner; `tauri.conf.json` sets no
+  `minimumSystemVersion` (the framework itself needs 10.14).
+- [ ] **Known limits / open questions:**
+  - `UNUserNotificationCenter` aborts a process that is not in an app bundle,
+    so `npm run dev` / `cargo run` now get no macOS notifications at all (the
+    code checks `NSBundle.mainBundle.bundleIdentifier` and logs once). The
+    old `mac_notification_sys::set_application("com.apple.Terminal")` dev
+    hack is gone with it. Test from `npm run build` (ad-hoc signed).
+  - A refusal is remembered for the run; allowing notifications later in
+    System Settings takes effect after a restart (no `getNotificationSettings`
+    re-check).
+  - How macOS lays out several actions is the OS's choice (one button plus an
+    "Options ▾" menu on some versions). The framework exposes them all; the
+    device check records what the owner's macOS shows.
+- [ ] **Device checks (macOS, bundled build):**
+  - First run: the system permission prompt appears; Allow → notifications
+    work; Don't Allow → one log line, no notifications, no crash.
+  - Buttons visible for every action type: conversation (Reply field, Send 👍,
+    Mark as Read); conversation with code (Copy code too); plain with code
+    (Copy code only); plain (none); takeover (Switch Here / No).
+  - Reply from the notification sends; Send 👍 sends the emoji; Mark as read
+    marks; Copy code on an MFA text from a reply-able sender copies the digits
+    with the reply field visible at the same time; the window stays hidden
+    for all four.
+  - Takeover alert: Switch Here opens the "move session here?" prompt; No
+    dismisses; clearing message notifications (read on the phone) leaves the
+    takeover alert.
+  - Changing the quick-action emoji in Settings changes the button title on
+    the next notification.
+
 ## v1.6.x — Popover said "Connected" while the session was open elsewhere
 
 Reported on macOS: Google's page showed its "Use here" prompt while the tray
@@ -221,8 +306,10 @@ Node 24. Each item ends with its own device check.
   gone. The trade of the reply field is a framework limit; the
   UserNotifications migration (UNNotificationCategory actions, several
   visible buttons plus a text-input action) on the roadmap removes it.
-  Device check pending (MFA text from a reply-able sender: Copy code visible,
-  no reply box; normal message: reply box; takeover: unchanged).
+  **Superseded by the v2.0 UserNotifications migration above:** the
+  NSUserNotification path and `mac_notification_buttons` are gone; Copy code
+  now sits next to the reply field (see "macOS notifications on the
+  UserNotifications framework").
 - [x] **Clipboard:** `arboard` 3 (default features off, text only), not
   `tauri-plugin-clipboard-manager`: the plugin wraps arboard anyway and would
   add plugin registration and a capability for a Rust-only call. One handle

@@ -27,12 +27,17 @@ arboard = { version = "3", default-features = false }
 # needed across macOS, Windows, Linux, or cross-compile CI).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
-# macOS-only: native NSUserNotificationCenter click/action handling and
-# NSProcessInfo App Nap activity control for reliable background operation.
+# macOS-only: native notifications through the UserNotifications framework
+# (UNUserNotificationCenter: categories with several buttons plus a reply
+# field, click/action handling) and NSProcessInfo App Nap activity control for
+# reliable background operation. The objc2 family is pinned to the versions
+# wry/tao already pull in, so no crate is compiled twice; block2 is the
+# framework's completion-handler blocks.
 [target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSAttributedString", "NSGeometry", "NSProcessInfo", "NSString", "NSObject", "NSUserNotification"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSProcessInfo", "NSSet", "NSString", "NSObject"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+block2 = "0.6"
 
 # Windows-only: needed to auto-grant WebView2 microphone/camera/notification
 # permission requests so calls and notifications work without prompts. Version

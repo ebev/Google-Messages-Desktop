@@ -1033,6 +1033,10 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
     CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
     set_paused_until_state(settings.paused_until);
     sync_os_keep_alive(app);
+    // The quick-action emoji is part of the registered notification buttons,
+    // and turning notifications on may need the permission request.
+    #[cfg(target_os = "macos")]
+    macos_native::sync_settings(settings);
 }
 
 // =============================================================================
@@ -1633,78 +1637,182 @@ fn verification_code(body: &str) -> Option<String> {
     None
 }
 
-// The visible buttons of a macOS notification. NSUserNotification has one
-// slot that holds either the action button or the inline reply field, never
-// both, so a notification that shows "Copy code" has no reply field.
+// The macOS notification categories, registered with UNUserNotificationCenter
+// at startup, one per set of buttons. A notification is delivered under the
+// category its kind and body call for (`mac_notification_layout`); the
+// buttons of each are listed by `mac_category_actions`.
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORY_CONVERSATION: &str = "gm_conversation";
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORY_CONVERSATION_CODE: &str = "gm_conversation_code";
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORY_PLAIN: &str = "gm_plain";
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORY_PLAIN_CODE: &str = "gm_plain_code";
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORY_TAKEOVER: &str = "gm_takeover";
+#[cfg(any(target_os = "macos", test))]
+const MAC_CATEGORIES: [&str; 5] = [
+    MAC_CATEGORY_CONVERSATION,
+    MAC_CATEGORY_CONVERSATION_CODE,
+    MAC_CATEGORY_PLAIN,
+    MAC_CATEGORY_PLAIN_CODE,
+    MAC_CATEGORY_TAKEOVER,
+];
+
+// Identifiers of the buttons on a macOS notification. The quick action
+// carries its emoji after the prefix, so handling a press needs no lookup of
+// what was configured when the notification was sent.
+#[cfg(any(target_os = "macos", test))]
+const MAC_ACTION_REPLY: &str = "gm-reply";
+#[cfg(any(target_os = "macos", test))]
+const MAC_QUICK_ACTION_PREFIX: &str = "gm-quick:";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ACTION_MARK_READ: &str = "gm-read";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ACTION_COPY_CODE: &str = "gm-copycode";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ACTION_SWITCH_HERE: &str = "gm-switch";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ACTION_NO: &str = "gm-no";
+
+// A button on a macOS notification, as registered in its category.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, PartialEq)]
-struct MacNotificationButtons {
-    // Title of the action button. `None` leaves the framework default alone,
-    // as the Plain notification has always been sent.
-    action_button: Option<&'static str>,
-    // Title of the other (dismiss) button next to it, when it is set.
-    other_button: Option<&'static str>,
-    // Whether the notification has a text field to reply in place.
-    reply_field: bool,
+enum MacAction {
+    CopyCode,
+    // The inline text field (a text-input action).
+    Reply,
+    // Sends this emoji.
+    QuickAction(String),
+    MarkRead,
+    SwitchHere,
+    No,
 }
 
-// Decides a macOS notification's buttons from its kind and body (owner
-// decision 2026-11-30): any message notification whose body carries a code
-// shows "Copy code" as its action button, reply-able sender or not. That
-// notification gives up its reply field, because the field shares the
-// button's slot; clicking the body still opens the chat, so a reply is one
-// tap away. A conversation without a code keeps its reply field, Plain is
-// unchanged, and the takeover notification is always Switch Here / No. The
-// supplemental menu (quick action, Mark as Read) is not decided here.
 #[cfg(any(target_os = "macos", test))]
-fn mac_notification_buttons(kind: &NotificationKind, body: &str) -> MacNotificationButtons {
-    let is_takeover = *kind == NotificationKind::Takeover;
-    if mac_copy_code(is_takeover, body).is_some() {
-        return MacNotificationButtons {
-            action_button: Some(COPY_CODE_LABEL),
-            other_button: None,
-            reply_field: false,
-        };
+impl MacAction {
+    fn identifier(&self) -> String {
+        match self {
+            MacAction::CopyCode => MAC_ACTION_COPY_CODE.to_string(),
+            MacAction::Reply => MAC_ACTION_REPLY.to_string(),
+            MacAction::QuickAction(emoji) => format!("{MAC_QUICK_ACTION_PREFIX}{emoji}"),
+            MacAction::MarkRead => MAC_ACTION_MARK_READ.to_string(),
+            MacAction::SwitchHere => MAC_ACTION_SWITCH_HERE.to_string(),
+            MacAction::No => MAC_ACTION_NO.to_string(),
+        }
     }
-    match kind {
-        NotificationKind::Takeover => MacNotificationButtons {
-            action_button: Some("Switch Here"),
-            other_button: Some("No"),
-            reply_field: false,
-        },
-        NotificationKind::Conversation { .. } => MacNotificationButtons {
-            action_button: None,
-            other_button: None,
-            reply_field: true,
-        },
-        NotificationKind::Plain => MacNotificationButtons {
-            action_button: None,
-            other_button: None,
-            reply_field: false,
-        },
+
+    fn title(&self) -> String {
+        match self {
+            MacAction::CopyCode => COPY_CODE_LABEL.to_string(),
+            MacAction::Reply => "Reply".to_string(),
+            MacAction::QuickAction(emoji) => format!("Send {emoji}"),
+            MacAction::MarkRead => "Mark as Read".to_string(),
+            MacAction::SwitchHere => "Switch Here".to_string(),
+            MacAction::No => "No".to_string(),
+        }
+    }
+
+    // Whether pressing the button brings the app to the front. Only Switch
+    // Here opens the window; the others act without it.
+    fn opens_app(&self) -> bool {
+        *self == MacAction::SwitchHere
     }
 }
 
-// The code a macOS notification's action button copies, when that button is
-// "Copy code": the first code in the body of any message notification. The
-// takeover notification's button is Switch Here whatever its text says. Used
-// both when building the notification (`mac_notification_buttons`) and when
-// its button is pressed (`mac_action_button_action`), so the two always
-// agree.
+// Which category a macOS notification is delivered under, and the code its
+// Copy code button copies. Both the deliver path (which puts the code in the
+// notification's userInfo) and the response path (which reads it back) go
+// through this, so the button and its press cannot disagree.
 #[cfg(any(target_os = "macos", test))]
-fn mac_copy_code(is_takeover: bool, body: &str) -> Option<String> {
-    if is_takeover {
-        return None;
-    }
-    verification_code(body)
+#[derive(Debug, PartialEq)]
+struct MacNotificationLayout {
+    category: &'static str,
+    code: Option<String>,
 }
 
-// What pressing a macOS notification's action button does: copy the code
-// when the button is "Copy code", otherwise nothing here (the caller then
-// opens the window, as before).
 #[cfg(any(target_os = "macos", test))]
-fn mac_action_button_action(is_takeover: bool, body: &str) -> Option<NotificationAction> {
-    mac_copy_code(is_takeover, body).map(NotificationAction::CopyCode)
+fn mac_notification_layout(kind: &NotificationKind, body: &str) -> MacNotificationLayout {
+    // Any message notification whose body carries a code offers Copy code,
+    // reply-able sender or not; the takeover notification never does,
+    // whatever its text says.
+    let (plain, with_code) = match kind {
+        NotificationKind::Takeover => {
+            return MacNotificationLayout {
+                category: MAC_CATEGORY_TAKEOVER,
+                code: None,
+            }
+        }
+        NotificationKind::Conversation { .. } => {
+            (MAC_CATEGORY_CONVERSATION, MAC_CATEGORY_CONVERSATION_CODE)
+        }
+        NotificationKind::Plain => (MAC_CATEGORY_PLAIN, MAC_CATEGORY_PLAIN_CODE),
+    };
+    let code = verification_code(body);
+    MacNotificationLayout {
+        category: if code.is_some() { with_code } else { plain },
+        code,
+    }
+}
+
+// The buttons of a category, in display order, with the configured quick
+// action (if any) on the conversation categories.
+#[cfg(any(target_os = "macos", test))]
+fn mac_category_actions(category: &str, quick_action: Option<&str>) -> Vec<MacAction> {
+    if category == MAC_CATEGORY_TAKEOVER {
+        return vec![MacAction::SwitchHere, MacAction::No];
+    }
+    let mut actions = Vec::new();
+    if category == MAC_CATEGORY_CONVERSATION_CODE || category == MAC_CATEGORY_PLAIN_CODE {
+        actions.push(MacAction::CopyCode);
+    }
+    if category == MAC_CATEGORY_CONVERSATION || category == MAC_CATEGORY_CONVERSATION_CODE {
+        actions.push(MacAction::Reply);
+        if let Some(emoji) = quick_action.filter(|emoji| !emoji.is_empty()) {
+            actions.push(MacAction::QuickAction(emoji.to_string()));
+        }
+        actions.push(MacAction::MarkRead);
+    }
+    actions
+}
+
+// What a response to a macOS notification means.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq)]
+enum MacResponse {
+    // Open the window (or, for the takeover notification, the "move session
+    // here?" prompt).
+    Click,
+    Action(NotificationAction),
+    Nothing,
+}
+
+// Routes a response by its action identifier: `None` is the body click
+// (UNNotificationDefaultActionIdentifier), `user_text` is what was typed in
+// the reply field, and `code` is the code the notification was delivered
+// with (its layout's).
+#[cfg(any(target_os = "macos", test))]
+fn mac_response(action: Option<&str>, user_text: Option<&str>, code: Option<&str>) -> MacResponse {
+    let Some(action) = action else {
+        return MacResponse::Click;
+    };
+    if let Some(emoji) = action.strip_prefix(MAC_QUICK_ACTION_PREFIX) {
+        return MacResponse::Action(NotificationAction::Reply(emoji.to_string()));
+    }
+    match action {
+        MAC_ACTION_SWITCH_HERE => MacResponse::Click,
+        MAC_ACTION_REPLY => match user_text {
+            Some(text) => MacResponse::Action(NotificationAction::Reply(text.to_string())),
+            None => MacResponse::Nothing,
+        },
+        MAC_ACTION_MARK_READ => MacResponse::Action(NotificationAction::MarkRead),
+        MAC_ACTION_COPY_CODE => match code {
+            Some(code) => MacResponse::Action(NotificationAction::CopyCode(code.to_string())),
+            None => MacResponse::Nothing,
+        },
+        _ => MacResponse::Nothing,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3372,7 +3480,7 @@ pub fn run() {
             CHECK_UPDATES.store(settings.check_updates, Ordering::Relaxed);
             set_paused_until_state(settings.paused_until);
             #[cfg(target_os = "macos")]
-            macos_native::init_notifications(&handle);
+            macos_native::init_notifications(&handle, &settings);
             #[cfg(windows)]
             windows_native::init_notifications(&handle);
             sync_os_keep_alive(&handle);
@@ -3452,177 +3560,266 @@ pub fn run() {
 // =============================================================================
 
 #[cfg(target_os = "macos")]
-// NSUserNotificationCenter works in ad-hoc signed and dev builds without an
-// Apple Developer provisioning profile (unlike UNUserNotificationCenter).
-#[allow(deprecated)]
 mod macos_native {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use block2::{DynBlock, RcBlock};
     use objc2::{
         class, define_class, msg_send,
         rc::Retained,
-        runtime::{AnyObject, ProtocolObject},
-        DefinedClass, MainThreadMarker, MainThreadOnly,
+        runtime::{AnyObject, Bool, ProtocolObject},
+        AnyThread, DefinedClass,
     };
     use objc2_foundation::{
-        ns_string, NSActivityOptions, NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo,
-        NSString, NSUserNotification, NSUserNotificationAction, NSUserNotificationActivationType,
-        NSUserNotificationCenter, NSUserNotificationCenterDelegate,
-        NSUserNotificationDefaultSoundName,
+        ns_string, NSActivityOptions, NSArray, NSBundle, NSDictionary, NSError, NSObject,
+        NSObjectProtocol, NSPoint, NSProcessInfo, NSSet, NSString,
     };
-    use std::cell::RefCell;
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+        UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
+        UNNotificationRequest, UNNotificationResponse, UNNotificationSound,
+        UNTextInputNotificationAction, UNTextInputNotificationResponse, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
+    };
 
-    use crate::{NotificationAction, NotificationKind};
+    use crate::{MacAction, MacResponse, NotificationKind, Settings};
 
-    // Identifiers of the extra buttons on a conversation notification. The
-    // quick action carries its emoji after the prefix, so handling a click
-    // needs no lookup of what was configured when the notification was sent.
-    const QUICK_ACTION_PREFIX: &str = "gm-quick:";
-    const MARK_READ_ACTION_ID: &str = "gm-read";
+    // Whether the user has allowed notifications, as the framework last
+    // reported. Asked once per run; the first time macOS shows its prompt.
+    const AUTH_NOT_ASKED: u8 = 0;
+    const AUTH_PENDING: u8 = 1;
+    const AUTH_GRANTED: u8 = 2;
+    const AUTH_DENIED: u8 = 3;
+    static AUTHORIZATION: AtomicU8 = AtomicU8::new(AUTH_NOT_ASKED);
+    // False when the process is not running from an app bundle (`cargo run`,
+    // `npm run dev`): UNUserNotificationCenter aborts the process there, so
+    // the whole path is skipped and nothing is shown.
+    static BUNDLED: AtomicBool = AtomicBool::new(false);
+    // The delegate, kept alive here because the center only holds it weakly.
+    static NOTIF_DELEGATE: OnceLock<Retained<GmNotificationDelegate>> = OnceLock::new();
+    // Identifiers of the notifications we have delivered and not yet closed,
+    // the bookkeeping for close and clear. The framework itself replaces a
+    // delivered notification when another is added with the same identifier.
+    static DELIVERED_NOTIFS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    // userInfo key under which a code-bearing notification carries the code
+    // its Copy code button copies (see `mac_notification_layout`).
+    fn code_key() -> &'static NSString {
+        ns_string!("gm-code")
+    }
 
     struct GmNotificationDelegateIvars {
         app: tauri::AppHandle,
     }
 
     define_class!(
+        // Not main-thread-only: the framework calls the delegate on its own
+        // queue, and anything touching windows is sent to the main thread.
         #[unsafe(super(NSObject))]
-        #[thread_kind = MainThreadOnly]
         #[ivars = GmNotificationDelegateIvars]
         struct GmNotificationDelegate;
 
         unsafe impl NSObjectProtocol for GmNotificationDelegate {}
 
-        #[allow(deprecated)]
-        unsafe impl NSUserNotificationCenterDelegate for GmNotificationDelegate {
-            #[unsafe(method(userNotificationCenter:didActivateNotification:))]
-            fn did_activate(
+        unsafe impl UNUserNotificationCenterDelegate for GmNotificationDelegate {
+            // Called when a notification arrives while the app is in the
+            // foreground: show it anyway, as the page's own notifications
+            // always did.
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
                 &self,
-                center: &NSUserNotificationCenter,
-                notification: &NSUserNotification,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
             ) {
-                let id = notification
-                    .identifier()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let activation = notification.activationType();
-                ipc_log!("notification activated: id={id} type={}", activation.0);
-                center.removeDeliveredNotification(notification);
-                DELIVERED_NOTIFS.with(|slot| slot.borrow_mut().remove(&id));
-                let app = &self.ivars().app;
-
-                if activation == NSUserNotificationActivationType::Replied
-                    || activation == NSUserNotificationActivationType::AdditionalActionClicked
-                {
-                    let title = notification
-                        .title()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    if let Some(action) = Self::chosen_action(notification, activation) {
-                        crate::handle_notification_action(app, &id, &title, action);
-                    }
-                    return;
-                }
-
-                let is_takeover = crate::is_takeover_notification(&id);
-                // The action button may be "Copy code". The code is found
-                // again in the notification's own text rather than kept in
-                // DELIVERED_NOTIFS: the delivered object carries its body,
-                // and the same helper that placed the button
-                // (`mac_copy_code`) decides, so the two cannot disagree.
-                // Copying returns here, so the window never opens for it.
-                if activation == NSUserNotificationActivationType::ActionButtonClicked {
-                    let body = notification
-                        .informativeText()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    if let Some(action) = crate::mac_action_button_action(is_takeover, &body) {
-                        let title = notification
-                            .title()
-                            .map(|s| s.to_string())
-                            .unwrap_or_default();
-                        crate::handle_notification_action(app, &id, &title, action);
-                        return;
-                    }
-                }
-
-                let clicked = activation == NSUserNotificationActivationType::ContentsClicked
-                    || activation == NSUserNotificationActivationType::ActionButtonClicked;
-                if !clicked {
-                    return;
-                }
-                crate::handle_notification_click(app, &id, is_takeover);
+                completion_handler.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound,));
             }
 
-            #[unsafe(method(userNotificationCenter:shouldPresentNotification:))]
-            fn should_present(
+            // The user clicked the notification, pressed one of its buttons,
+            // or sent a reply from it. Everything needed is read from the
+            // response here (on the framework's thread); the handling runs on
+            // the main thread.
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(
                 &self,
-                _center: &NSUserNotificationCenter,
-                _notification: &NSUserNotification,
-            ) -> bool {
-                true
+                _center: &UNUserNotificationCenter,
+                response: &UNNotificationResponse,
+                completion_handler: &DynBlock<dyn Fn()>,
+            ) {
+                let request = response.notification().request();
+                let id = request.identifier().to_string();
+                let content = request.content();
+                let title = content.title().to_string();
+                let code = content
+                    .userInfo()
+                    .objectForKey(code_key())
+                    .and_then(|value| value.downcast::<NSString>().ok())
+                    .map(|code| code.to_string());
+                let action_id = response.actionIdentifier();
+                // SAFETY: reading a framework constant.
+                let is_click = unsafe { &*action_id == UNNotificationDefaultActionIdentifier };
+                let action = (!is_click).then(|| action_id.to_string());
+                let user_text = response
+                    .downcast_ref::<UNTextInputNotificationResponse>()
+                    .map(|reply| reply.userText().to_string());
+                ipc_log!("notification response: id={id} action={action:?}");
+                if let Ok(mut delivered) = DELIVERED_NOTIFS.lock() {
+                    delivered.remove(&id);
+                }
+
+                let outcome =
+                    crate::mac_response(action.as_deref(), user_text.as_deref(), code.as_deref());
+                let app = self.ivars().app.clone();
+                let _ = self.ivars().app.run_on_main_thread(move || match outcome {
+                    MacResponse::Click => {
+                        let is_takeover = crate::is_takeover_notification(&id);
+                        crate::handle_notification_click(&app, &id, is_takeover);
+                    }
+                    MacResponse::Action(action) => {
+                        crate::handle_notification_action(&app, &id, &title, action);
+                    }
+                    MacResponse::Nothing => {}
+                });
+                completion_handler.call(());
             }
         }
     );
 
     impl GmNotificationDelegate {
-        // What the user chose on a conversation notification: text typed into
-        // the reply field, or one of the extra buttons.
-        #[allow(deprecated)]
-        fn chosen_action(
-            notification: &NSUserNotification,
-            activation: NSUserNotificationActivationType,
-        ) -> Option<NotificationAction> {
-            if activation == NSUserNotificationActivationType::Replied {
-                let text = notification.response()?.string().to_string();
-                return Some(NotificationAction::Reply(text));
-            }
-            let action_id = notification
-                .additionalActivationAction()?
-                .identifier()?
-                .to_string();
-            if let Some(emoji) = action_id.strip_prefix(QUICK_ACTION_PREFIX) {
-                Some(NotificationAction::Reply(emoji.to_string()))
-            } else if action_id == MARK_READ_ACTION_ID {
-                Some(NotificationAction::MarkRead)
-            } else {
-                None
-            }
-        }
-
-        fn new(mtm: MainThreadMarker, app: tauri::AppHandle) -> Retained<Self> {
-            let delegate = mtm
-                .alloc::<GmNotificationDelegate>()
-                .set_ivars(GmNotificationDelegateIvars { app });
-            unsafe { msg_send![super(delegate), init] }
+        fn new(app: tauri::AppHandle) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(GmNotificationDelegateIvars { app });
+            unsafe { msg_send![super(this), init] }
         }
     }
 
     thread_local! {
         static ACTIVITY_TOKEN: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> =
             const { RefCell::new(None) };
-        static NOTIF_DELEGATE: RefCell<Option<Retained<GmNotificationDelegate>>> =
-            const { RefCell::new(None) };
-        static DELIVERED_NOTIFS: RefCell<std::collections::HashMap<String, Retained<NSUserNotification>>> =
-            RefCell::new(std::collections::HashMap::new());
     }
 
-    pub fn init_notifications(app: &tauri::AppHandle) {
-        if tauri::is_dev() {
-            let _ = mac_notification_sys::set_application("com.apple.Terminal");
+    // Sets up the notification center: the delegate, the categories, and
+    // (when notifications are on) the permission request. Must run before
+    // any notification is sent.
+    pub fn init_notifications(app: &tauri::AppHandle, settings: &Settings) {
+        let bundled = NSBundle::mainBundle().bundleIdentifier().is_some();
+        BUNDLED.store(bundled, Ordering::Relaxed);
+        if !bundled {
+            eprintln!(
+                "[notifications] not running from an app bundle; macOS notifications are off \
+                 (UNUserNotificationCenter needs the bundled app)"
+            );
+            return;
         }
-        let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            let Some(mtm) = MainThreadMarker::new() else {
+        let delegate = NOTIF_DELEGATE.get_or_init(|| GmNotificationDelegate::new(app.clone()));
+        UNUserNotificationCenter::currentNotificationCenter()
+            .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
+        sync_settings(settings);
+    }
+
+    // Applies the settings that concern the notification center: the
+    // categories are registered again so the quick-action button shows the
+    // configured emoji, and permission is asked for once notifications are
+    // on (a no-op after the first time).
+    pub fn sync_settings(settings: &Settings) {
+        if !BUNDLED.load(Ordering::Relaxed) {
+            return;
+        }
+        register_categories(Some(settings.quick_action.as_str()));
+        if settings.show_notifications {
+            request_authorization();
+        }
+    }
+
+    // Registers one category per button layout (see `MAC_CATEGORIES`); a
+    // notification names the one it wants in its content.
+    fn register_categories(quick_action: Option<&str>) {
+        let no_intents = NSArray::<NSString>::new();
+        let categories: Vec<Retained<UNNotificationCategory>> = crate::MAC_CATEGORIES
+            .iter()
+            .map(|category| {
+                let actions: Vec<Retained<UNNotificationAction>> =
+                    crate::mac_category_actions(category, quick_action)
+                        .iter()
+                        .map(notification_action)
+                        .collect();
+                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                    &NSString::from_str(category),
+                    &NSArray::from_retained_slice(&actions),
+                    &no_intents,
+                    UNNotificationCategoryOptions::empty(),
+                )
+            })
+            .collect();
+        UNUserNotificationCenter::currentNotificationCenter()
+            .setNotificationCategories(&NSSet::from_retained_slice(&categories));
+    }
+
+    // A button of a category. Reply is the inline text field; Switch Here is
+    // the only button that brings the app forward.
+    fn notification_action(action: &MacAction) -> Retained<UNNotificationAction> {
+        let identifier = NSString::from_str(&action.identifier());
+        let title = NSString::from_str(&action.title());
+        let options = if action.opens_app() {
+            UNNotificationActionOptions::Foreground
+        } else {
+            UNNotificationActionOptions::empty()
+        };
+        if *action == MacAction::Reply {
+            return UNTextInputNotificationAction::actionWithIdentifier_title_options_textInputButtonTitle_textInputPlaceholder(
+                &identifier,
+                &title,
+                options,
+                ns_string!("Send"),
+                ns_string!("Reply…"),
+            )
+            .into_super();
+        }
+        UNNotificationAction::actionWithIdentifier_title_options(&identifier, &title, options)
+    }
+
+    // Asks the user for permission to show alerts with sound (not badges:
+    // the app manages its own). The first request shows macOS's prompt;
+    // later ones return the standing answer. A refusal is logged once, and
+    // notifications are then dropped until it is allowed in System Settings.
+    fn request_authorization() {
+        if AUTHORIZATION
+            .compare_exchange(
+                AUTH_NOT_ASKED,
+                AUTH_PENDING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let handler = RcBlock::new(|granted: Bool, error: *mut NSError| {
+            if granted.as_bool() {
+                AUTHORIZATION.store(AUTH_GRANTED, Ordering::Relaxed);
                 return;
-            };
-            let delegate = GmNotificationDelegate::new(mtm, app_clone);
-            let proto = ProtocolObject::from_ref(&*delegate);
-            #[allow(deprecated)]
-            unsafe {
-                NSUserNotificationCenter::defaultUserNotificationCenter().setDelegate(Some(proto));
             }
-            NOTIF_DELEGATE.with(|slot| {
-                *slot.borrow_mut() = Some(delegate);
-            });
+            AUTHORIZATION.store(AUTH_DENIED, Ordering::Relaxed);
+            // SAFETY: the framework passes either null or a valid NSError.
+            let reason = unsafe { error.as_ref() }
+                .map(|error| error.localizedDescription().to_string())
+                .unwrap_or_else(|| "not allowed by the user".to_string());
+            eprintln!(
+                "[notifications] macOS notification permission not granted ({reason}); \
+                 notifications stay off until allowed in System Settings > Notifications"
+            );
         });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &handler,
+            );
     }
 
     pub fn set_keep_alive(app: &tauri::AppHandle, enabled: bool) {
@@ -3646,77 +3843,132 @@ mod macos_native {
         });
     }
 
+    // Delivers a notification under the category its kind and body call for
+    // (`mac_notification_layout`); the code, if any, travels in userInfo for
+    // the Copy code button. Re-sending an id that is still on screen replaces
+    // that notification. The center is thread-safe, so this runs on the
+    // calling thread.
     pub fn send_notification(
-        app: &tauri::AppHandle,
+        _app: &tauri::AppHandle,
         id: String,
         title: String,
         body: String,
         kind: NotificationKind,
     ) {
-        let _ = app.run_on_main_thread(move || {
-            #[allow(deprecated)]
-            {
-                let center = NSUserNotificationCenter::defaultUserNotificationCenter();
-
-                DELIVERED_NOTIFS.with(|slot| {
-                    if let Some(prev) = slot.borrow_mut().remove(&id) {
-                        center.removeDeliveredNotification(&prev);
-                    }
-                });
-
-                let notif = NSUserNotification::new();
-                notif.setTitle(Some(&NSString::from_str(&title)));
-                if !body.is_empty() {
-                    notif.setInformativeText(Some(&NSString::from_str(&body)));
-                }
-                notif.setIdentifier(Some(&NSString::from_str(&id)));
-                unsafe {
-                    notif.setSoundName(Some(NSUserNotificationDefaultSoundName));
-                }
-                // The visible buttons: Switch Here / No, "Copy code" when
-                // the body has a code (pressing it is routed by
-                // `mac_action_button_action` in `did_activate`), or the
-                // reply field. A notification showing Copy code has no reply
-                // field: the two share one slot.
-                let buttons = crate::mac_notification_buttons(&kind, &body);
-                if let Some(label) = buttons.action_button {
-                    notif.setHasActionButton(true);
-                    notif.setActionButtonTitle(&NSString::from_str(label));
-                }
-                if let Some(label) = buttons.other_button {
-                    notif.setOtherButtonTitle(&NSString::from_str(label));
-                }
-                if buttons.reply_field {
-                    notif.setHasReplyButton(true);
-                    notif.setResponsePlaceholder(Some(ns_string!("Reply…")));
-                }
-                // A conversation's extra buttons, in the menu next to the
-                // action button, whichever that button is.
-                if let NotificationKind::Conversation { quick_action } = &kind {
-                    let mut actions = Vec::new();
-                    if let Some(emoji) = quick_action {
-                        actions.push(notification_action(
-                            &format!("{QUICK_ACTION_PREFIX}{emoji}"),
-                            &format!("Send {emoji}"),
-                        ));
-                    }
-                    actions.push(notification_action(MARK_READ_ACTION_ID, "Mark as Read"));
-                    notif.setAdditionalActions(Some(&NSArray::from_retained_slice(&actions)));
-                }
-                center.deliverNotification(&notif);
-                DELIVERED_NOTIFS.with(|slot| {
-                    slot.borrow_mut().insert(id, notif);
-                });
+        if !BUNDLED.load(Ordering::Relaxed) {
+            return;
+        }
+        match AUTHORIZATION.load(Ordering::Relaxed) {
+            AUTH_DENIED => {
+                ipc_log!("notification dropped, permission not granted: id={id}");
+                return;
             }
-        });
+            // Notifications were turned on after startup without a request
+            // yet; the request is made now and this one may be refused while
+            // the prompt is up.
+            AUTH_NOT_ASKED => request_authorization(),
+            _ => {}
+        }
+
+        let layout = crate::mac_notification_layout(&kind, &body);
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&title));
+        content.setBody(&NSString::from_str(&body));
+        content.setCategoryIdentifier(&NSString::from_str(layout.category));
+        let sound = UNNotificationSound::defaultSound();
+        content.setSound(Some(&*sound));
+        if let Some(code) = &layout.code {
+            let code = NSString::from_str(code);
+            let user_info = NSDictionary::from_slices(&[code_key()], &[&*code]);
+            // SAFETY: userInfo takes a dictionary of property-list objects;
+            // this one holds a single NSString under an NSString key.
+            let _: () = unsafe { msg_send![&*content, setUserInfo: &*user_info] };
+        }
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &NSString::from_str(&id),
+            &content,
+            None,
+        );
+        if let Ok(mut delivered) = DELIVERED_NOTIFS.lock() {
+            delivered.insert(id.clone());
+        }
+        let handler = RcBlock::new(move |error: *mut NSError| log_delivery_error(&id, error));
+        UNUserNotificationCenter::currentNotificationCenter()
+            .addNotificationRequest_withCompletionHandler(&request, Some(&*handler));
     }
 
-    #[allow(deprecated)]
-    fn notification_action(id: &str, title: &str) -> Retained<NSUserNotificationAction> {
-        NSUserNotificationAction::actionWithIdentifier_title(
-            Some(&NSString::from_str(id)),
-            Some(&NSString::from_str(title)),
-        )
+    // Debug builds log a notification the framework refused (for example
+    // while the permission prompt is still up).
+    #[cfg(debug_assertions)]
+    fn log_delivery_error(id: &str, error: *mut NSError) {
+        // SAFETY: the framework passes either null or a valid NSError.
+        if let Some(error) = unsafe { error.as_ref() } {
+            eprintln!(
+                "[ipc] notification not delivered: id={id} error={}",
+                error.localizedDescription()
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn log_delivery_error(_id: &str, _error: *mut NSError) {}
+
+    // Removes notifications by identifier, whether delivered or still pending.
+    fn remove_notifications(ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let ids: Vec<Retained<NSString>> = ids.iter().map(|id| NSString::from_str(id)).collect();
+        let ids = NSArray::from_retained_slice(&ids);
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+    }
+
+    pub fn close_notification(_app: &tauri::AppHandle, id: &str) {
+        if !BUNDLED.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut delivered) = DELIVERED_NOTIFS.lock() {
+            delivered.remove(id);
+        }
+        remove_notifications(&[id.to_string()]);
+    }
+
+    // Removes every delivered message notification, including any left from
+    // an earlier run. The takeover notification is left in place: it is
+    // cleared only when the session comes back.
+    pub fn clear_notifications(_app: &tauri::AppHandle) {
+        if !BUNDLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let ours: Vec<String> = DELIVERED_NOTIFS
+            .lock()
+            .map(|mut delivered| {
+                let ids: Vec<String> = delivered
+                    .iter()
+                    .filter(|id| !crate::is_takeover_notification(id))
+                    .cloned()
+                    .collect();
+                delivered.retain(|id| crate::is_takeover_notification(id));
+                ids
+            })
+            .unwrap_or_default();
+        remove_notifications(&ours);
+        // Delivered notifications outlive the process that sent them, so the
+        // center is asked for the rest.
+        let handler = RcBlock::new(|notifications: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the framework passes a valid array for the call.
+            let notifications = unsafe { notifications.as_ref() };
+            let ids: Vec<String> = notifications
+                .iter()
+                .map(|notification| notification.request().identifier().to_string())
+                .filter(|id| !crate::is_takeover_notification(id))
+                .collect();
+            remove_notifications(&ids);
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .getDeliveredNotificationsWithCompletionHandler(&handler);
     }
 
     const KEY_DOWN: usize = 10; // NSEventTypeKeyDown
@@ -3766,47 +4018,6 @@ mod macos_native {
                 }
             })
             .is_ok()
-    }
-
-    pub fn close_notification(app: &tauri::AppHandle, id: &str) {
-        let id = id.to_string();
-        let _ = app.run_on_main_thread(move || {
-            #[allow(deprecated)]
-            {
-                let center = NSUserNotificationCenter::defaultUserNotificationCenter();
-                let removed = DELIVERED_NOTIFS.with(|slot| slot.borrow_mut().remove(&id));
-                if let Some(notif) = removed {
-                    center.removeDeliveredNotification(&notif);
-                } else {
-                    let temp = NSUserNotification::new();
-                    temp.setIdentifier(Some(&NSString::from_str(&id)));
-                    center.removeDeliveredNotification(&temp);
-                }
-            }
-        });
-    }
-
-    // Removes every delivered message notification. The takeover notification
-    // is left in place: it is cleared only when the session comes back.
-    pub fn clear_notifications(app: &tauri::AppHandle) {
-        let _ = app.run_on_main_thread(move || {
-            #[allow(deprecated)]
-            {
-                DELIVERED_NOTIFS.with(|slot| {
-                    slot.borrow_mut()
-                        .retain(|id, _| crate::is_takeover_notification(id))
-                });
-                let center = NSUserNotificationCenter::defaultUserNotificationCenter();
-                for notif in center.deliveredNotifications().iter() {
-                    let is_takeover = notif
-                        .identifier()
-                        .is_some_and(|id| crate::is_takeover_notification(&id.to_string()));
-                    if !is_takeover {
-                        center.removeDeliveredNotification(&notif);
-                    }
-                }
-            }
-        });
     }
 }
 
@@ -4462,108 +4673,212 @@ mod tests {
         }
     }
 
+    fn mac_layout(category: &'static str, code: Option<&str>) -> MacNotificationLayout {
+        MacNotificationLayout {
+            category,
+            code: code.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn mac_copy_code_is_the_action_button_on_every_code_bearing_notification() {
-        let copy_code = MacNotificationButtons {
-            action_button: Some("Copy code"),
-            other_button: None,
-            reply_field: false,
-        };
-        // Owner decision 2026-11-30: a reply-able sender's code shows Copy
-        // code as the visible button too. That notification has no reply
-        // field, because the field and the button share one slot.
+    fn mac_code_bearing_notifications_show_copy_code_first_and_keep_their_reply_field() {
+        // A reply-able sender's code: Copy code AND the reply field, quick
+        // action and Mark as Read, all at once. (NSUserNotification gave the
+        // button and the field one slot; UserNotifications does not.)
         assert_eq!(
-            mac_notification_buttons(&mac_conversation(), "Your code is 1234"),
-            copy_code
+            mac_notification_layout(&mac_conversation(), "Your code is 1234"),
+            mac_layout(MAC_CATEGORY_CONVERSATION_CODE, Some("1234"))
         );
         assert_eq!(
-            mac_notification_buttons(&NotificationKind::Plain, "G-482913 is your code"),
-            copy_code
+            mac_category_actions(MAC_CATEGORY_CONVERSATION_CODE, Some("👍")),
+            vec![
+                MacAction::CopyCode,
+                MacAction::Reply,
+                MacAction::QuickAction("👍".to_string()),
+                MacAction::MarkRead,
+            ]
         );
         // The code the button carries is the one `verification_code` finds.
         assert_eq!(
-            mac_copy_code(false, "Your code is 1234"),
-            Some("1234".to_string())
+            mac_notification_layout(&NotificationKind::Plain, "G-482913 is your code"),
+            mac_layout(MAC_CATEGORY_PLAIN_CODE, Some("482913"))
         );
         assert_eq!(
-            mac_copy_code(false, "G-482913 is your code"),
-            Some("482913".to_string())
+            mac_category_actions(MAC_CATEGORY_PLAIN_CODE, Some("👍")),
+            vec![MacAction::CopyCode]
         );
     }
 
     #[test]
-    fn mac_conversations_without_a_code_keep_their_reply_field() {
+    fn mac_conversations_without_a_code_offer_reply_quick_action_and_mark_read() {
         assert_eq!(
-            mac_notification_buttons(&mac_conversation(), "see you at 5"),
-            MacNotificationButtons {
-                action_button: None,
-                other_button: None,
-                reply_field: true,
-            }
+            mac_notification_layout(&mac_conversation(), "see you at 5"),
+            mac_layout(MAC_CATEGORY_CONVERSATION, None)
         );
         // A phone number is not a code.
         assert_eq!(
-            mac_notification_buttons(&mac_conversation(), "Call 555-1234"),
-            MacNotificationButtons {
-                action_button: None,
-                other_button: None,
-                reply_field: true,
-            }
+            mac_notification_layout(&mac_conversation(), "Call 555-1234"),
+            mac_layout(MAC_CATEGORY_CONVERSATION, None)
         );
-        // Plain without a code is sent as it always was: no buttons set.
         assert_eq!(
-            mac_notification_buttons(&NotificationKind::Plain, "see you at 5"),
-            MacNotificationButtons {
-                action_button: None,
-                other_button: None,
-                reply_field: false,
-            }
+            mac_category_actions(MAC_CATEGORY_CONVERSATION, Some("👍")),
+            vec![
+                MacAction::Reply,
+                MacAction::QuickAction("👍".to_string()),
+                MacAction::MarkRead,
+            ]
         );
-    }
-
-    #[test]
-    fn mac_notifications_without_a_code_get_no_copy_button() {
-        assert_eq!(mac_copy_code(false, "see you at 5"), None);
-        assert_eq!(mac_copy_code(false, "Call 555-1234"), None);
-        // The takeover notification keeps Switch Here, whatever its text.
-        assert_eq!(mac_copy_code(true, "Code 1234"), None);
+        // The quick action is off when Settings has no emoji.
+        assert_eq!(
+            mac_category_actions(MAC_CATEGORY_CONVERSATION, None),
+            vec![MacAction::Reply, MacAction::MarkRead]
+        );
+        assert_eq!(
+            mac_category_actions(MAC_CATEGORY_CONVERSATION, Some("")),
+            vec![MacAction::Reply, MacAction::MarkRead]
+        );
+        // Plain without a code has no buttons, as it always was.
+        assert_eq!(
+            mac_notification_layout(&NotificationKind::Plain, "see you at 5"),
+            mac_layout(MAC_CATEGORY_PLAIN, None)
+        );
+        assert_eq!(mac_category_actions(MAC_CATEGORY_PLAIN, Some("👍")), vec![]);
     }
 
     #[test]
     fn mac_takeover_notification_keeps_switch_here_and_no() {
-        let takeover = MacNotificationButtons {
-            action_button: Some("Switch Here"),
-            other_button: Some("No"),
-            reply_field: false,
-        };
+        let takeover = mac_layout(MAC_CATEGORY_TAKEOVER, None);
         assert_eq!(
-            mac_notification_buttons(&NotificationKind::Takeover, ""),
+            mac_notification_layout(&NotificationKind::Takeover, ""),
             takeover
         );
-        // Even when its text happens to contain digits.
+        // Even when its text happens to contain digits: no Copy code.
         assert_eq!(
-            mac_notification_buttons(&NotificationKind::Takeover, "Code 1234"),
+            mac_notification_layout(&NotificationKind::Takeover, "Code 1234"),
             takeover
+        );
+        assert_eq!(
+            mac_category_actions(MAC_CATEGORY_TAKEOVER, Some("👍")),
+            vec![MacAction::SwitchHere, MacAction::No]
+        );
+        assert_eq!(MacAction::SwitchHere.title(), "Switch Here");
+        assert_eq!(MacAction::No.title(), "No");
+        // Only Switch Here brings the window forward.
+        assert!(MacAction::SwitchHere.opens_app());
+        for action in [
+            MacAction::No,
+            MacAction::CopyCode,
+            MacAction::Reply,
+            MacAction::QuickAction("👍".to_string()),
+            MacAction::MarkRead,
+        ] {
+            assert!(!action.opens_app(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn mac_categories_have_distinct_actions_and_reply_only_where_the_reply_field_was() {
+        for quick_action in [Some("👍"), None] {
+            for category in MAC_CATEGORIES {
+                let actions = mac_category_actions(category, quick_action);
+                let ids: Vec<String> = actions.iter().map(MacAction::identifier).collect();
+                let distinct: BTreeSet<&String> = ids.iter().collect();
+                assert_eq!(distinct.len(), ids.len(), "{category}: {ids:?}");
+                for action in &actions {
+                    assert!(!action.identifier().is_empty(), "{category}: {action:?}");
+                    assert!(!action.title().is_empty(), "{category}: {action:?}");
+                }
+                // The reply field is on conversation notifications only, as
+                // before; Copy code on the code-bearing categories only.
+                let is_conversation = category.starts_with("gm_conversation");
+                assert_eq!(
+                    actions.contains(&MacAction::Reply),
+                    is_conversation,
+                    "{category}"
+                );
+                assert_eq!(
+                    actions.contains(&MacAction::MarkRead),
+                    is_conversation,
+                    "{category}"
+                );
+                assert_eq!(
+                    actions.contains(&MacAction::CopyCode),
+                    category.ends_with("_code"),
+                    "{category}"
+                );
+                assert_eq!(
+                    actions.contains(&MacAction::QuickAction("👍".to_string())),
+                    is_conversation && quick_action.is_some(),
+                    "{category}"
+                );
+            }
+        }
+        // The identifiers the response path parses.
+        assert_eq!(
+            MacAction::QuickAction("👍".to_string()).identifier(),
+            "gm-quick:👍"
+        );
+        assert_eq!(MacAction::QuickAction("👍".to_string()).title(), "Send 👍");
+        assert_eq!(MacAction::MarkRead.identifier(), "gm-read");
+        assert_eq!(MacAction::MarkRead.title(), "Mark as Read");
+        assert_eq!(MacAction::CopyCode.identifier(), "gm-copycode");
+        assert_eq!(MacAction::CopyCode.title(), COPY_CODE_LABEL);
+        assert_eq!(MacAction::Reply.identifier(), "gm-reply");
+        assert_eq!(MacAction::Reply.title(), "Reply");
+    }
+
+    #[test]
+    fn mac_responses_route_to_the_shared_handlers() {
+        // The body click, and Switch Here, open the window (the takeover
+        // notification's click opens its prompt instead; the caller decides
+        // by the notification id).
+        assert_eq!(mac_response(None, None, None), MacResponse::Click);
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_SWITCH_HERE), None, None),
+            MacResponse::Click
+        );
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_NO), None, None),
+            MacResponse::Nothing
+        );
+        // The reply field sends its text; nothing is sent without text.
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_REPLY), Some("on my way"), None),
+            MacResponse::Action(NotificationAction::Reply("on my way".to_string()))
+        );
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_REPLY), None, None),
+            MacResponse::Nothing
+        );
+        assert_eq!(
+            mac_response(Some("gm-quick:👍"), None, None),
+            MacResponse::Action(NotificationAction::Reply("👍".to_string()))
+        );
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_MARK_READ), None, None),
+            MacResponse::Action(NotificationAction::MarkRead)
+        );
+        // Copy code copies the code the notification was delivered with and
+        // never opens the window; with no code there is nothing to copy.
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_COPY_CODE), None, Some("482913")),
+            MacResponse::Action(NotificationAction::CopyCode("482913".to_string()))
+        );
+        assert_eq!(
+            mac_response(Some(MAC_ACTION_COPY_CODE), None, None),
+            MacResponse::Nothing
+        );
+        assert_eq!(
+            mac_response(Some("something-else"), None, None),
+            MacResponse::Nothing
         );
     }
 
     #[test]
-    fn mac_action_button_copies_only_when_it_is_the_copy_button() {
-        // `Some` makes `did_activate` copy and return before the window
-        // opens; `None` lets the action button open the window, as before.
-        assert_eq!(
-            mac_action_button_action(false, "Your code is 482913"),
-            Some(NotificationAction::CopyCode("482913".to_string()))
-        );
-        assert_eq!(mac_action_button_action(false, "hello"), None);
-        assert_eq!(mac_action_button_action(true, "Code 1234"), None);
-    }
-
-    #[test]
-    fn mac_action_button_click_copies_the_code_that_placed_the_button() {
-        // The click path re-derives the code from the delivered body with the
-        // same helper the builder used, so a reply-able sender's code copies
-        // (and never opens the window) exactly when Copy code was shown.
+    fn mac_copy_code_press_copies_the_code_that_placed_the_button() {
+        // The response path copies the layout's code, the same value the
+        // deliver path put in the notification, so a reply-able sender's
+        // code copies exactly when Copy code was shown.
         for (kind, body) in [
             (mac_conversation(), "Your Acme code is 482913."),
             (
@@ -4571,22 +4886,22 @@ mod tests {
                 "G-123456 is your Google verification code",
             ),
         ] {
-            let is_takeover = kind == NotificationKind::Takeover;
-            let buttons = mac_notification_buttons(&kind, body);
-            assert_eq!(buttons.action_button, Some("Copy code"));
+            let layout = mac_notification_layout(&kind, body);
+            let code = layout.code.clone().expect("the body has a code");
+            assert!(mac_category_actions(layout.category, None).contains(&MacAction::CopyCode));
             assert_eq!(
-                mac_action_button_action(is_takeover, body),
-                mac_copy_code(is_takeover, body).map(NotificationAction::CopyCode)
+                mac_response(Some(MAC_ACTION_COPY_CODE), None, layout.code.as_deref()),
+                MacResponse::Action(NotificationAction::CopyCode(code))
             );
-            assert!(mac_action_button_action(is_takeover, body).is_some());
         }
-        // No Copy code button, no copy: the click opens the window.
-        let body = "see you at 5";
+        // No code, no Copy code button, and the body click opens the window.
+        let layout = mac_notification_layout(&mac_conversation(), "see you at 5");
+        assert_eq!(layout.code, None);
+        assert!(!mac_category_actions(layout.category, None).contains(&MacAction::CopyCode));
         assert_eq!(
-            mac_notification_buttons(&mac_conversation(), body).action_button,
-            None
+            mac_response(None, None, layout.code.as_deref()),
+            MacResponse::Click
         );
-        assert_eq!(mac_action_button_action(false, body), None);
     }
 
     #[test]

@@ -44,14 +44,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   immediately; `paused_until` is persisted in `settings.json` so pauses survive
   restarts.
 
+### Changed
+- **macOS notifications now use the UserNotifications framework**
+  (`UNUserNotificationCenter`) instead of the deprecated `NSUserNotification`.
+  Each notification is delivered under a registered category, so Copy code,
+  the quick-action emoji and Mark as Read are buttons alongside the reply
+  field, all at once, instead of sharing one slot (Copy code used to replace
+  the reply field, and the emoji and Mark as Read lived in the "Show ▾"
+  menu). The takeover alert keeps Switch Here / No; clicking a notification
+  body still opens the chat. On first launch macOS asks whether Google
+  Messages may send notifications (alerts and sounds; the app keeps managing
+  its own badges); if that is declined, the app logs it once and shows no
+  notifications until they are allowed in System Settings > Notifications.
+  Notifications are only available from the bundled app, not from `npm run
+  dev`, because the framework requires an app bundle.
+
 ### Fixed
 - **macOS: "Copy code" is the visible button on every code-bearing
   notification, including ones from reply-able senders.** 1.6.1 left Copy
   code in the "Reply ▾" menu whenever the notification had a reply field, so
   a real MFA code from a contact was two clicks away. Now any message
   notification whose text carries a code shows Copy code as its action
-  button. That notification trades its inline reply field for the button
-  (macOS gives the two one slot); clicking the body still opens the chat.
+  button. With the UserNotifications migration above, that notification
+  keeps its reply field as well; clicking the body still opens the chat.
   Messages without a code keep their reply field, and the takeover alert is
   unchanged.
 - **The popover no longer says Connected while Messages is open on another
