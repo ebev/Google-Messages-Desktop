@@ -65,7 +65,7 @@ function runGit(cwd, args) {
 export function checkBaselineTag(
     cwd = process.cwd(),
     baselineTag = BASELINE_TAG,
-    branch = process.env.GITHUB_REF_NAME || '',
+    branch = '',
 ) {
     const candidates = branch === 'dev' && baselineTag === BASELINE_TAG
         ? [BASELINE_TAG, DEV_BASELINE_TAG]
