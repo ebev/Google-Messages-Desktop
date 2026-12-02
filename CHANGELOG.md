@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-02
+
 ### Changed
 - **Windows NSIS upgrades now replace the installed app in place by default.**
   Running a newer installer over an existing install skips the
@@ -17,15 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgraded.
 - **Windows tray flyout footer layout and Open window control:** moved the
   notification-silence control directly into the Windows flyout's footer action
-  row (`[status] … [open][silence][mark-all][settings][quit]`) with a visible
-  bell icon + **Silence** label (and **Silenced · until HH:MM** when paused,
-  clicking to resume; expanding **1 hour** / **Until tomorrow** choices below
-  the row) so nothing floats detached above a divider. Added an explicit **Open
-  window** control in the footer action row (accessible label `"Open window"`,
-  reusing `popover_action` `"show"`) and an inline **Open window** button beside
-  the **Not signed in** status text so users can always reach the main window,
-  especially when unpaired. The macOS menu-bar panel keeps status in the title
-  and the pause entry as a stacked footer menu item.
+  row (`[status] … [open][silence][mark-all][settings][quit]`) as an icon-only
+  bell button with dynamic tooltip/aria-label (`Silence notifications` /
+  `Silenced · until HH:MM`, clicking to resume; expanding **1 hour** / **Until
+  tomorrow** choices below the row) so nothing floats detached above a divider.
+  Added an explicit **Open window** control in the footer action row
+  (accessible label `"Open window"`, reusing `popover_action` `"show"`) and an
+  inline **Open window** button beside the **Not signed in** status text so
+  users can always reach the main window, especially when unpaired. The macOS
+  menu-bar panel keeps status in the title and the pause entry as a stacked
+  footer menu item.
 
 ### Fixed
 - **Single-row "✓ Mark read" in the tray popover now identifies conversations by
@@ -48,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   markup-proof fallback, if the page stays in `loading` with no main UI for 15
   continuous seconds, it reports `signed-out` instead, resetting the timer
   whenever the state leaves `loading` and returning to `connected` once paired.
+
 ### Added
 - **Build identity shown in Settings and diagnostics:** `src-tauri/build.rs`
   now embeds the git short SHA (`GIT_SHA`) and UTC build date (`BUILD_DATE`)
@@ -65,12 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-alpha` / `-beta` / `-rc` suffixes using SemVer 2.0.0 precedence (numeric
   triple first, pre-releases sorting before their final release, numeric
   pre-release identifiers compared numerically). When the newest available
-  build is a pre-release, Settings shows a **Pre-release** tag alongside
-  `Update available: vX.Y.Z` and the **Download** link to its release page.
-
-## [2.0.0] - 2026-11-30
-
-### Added
+  build is a pre-release with attached assets, Settings shows a **Pre-release**
+  tag alongside `Update available: vX.Y.Z` and the **Download** link to its
+  release page.
 - **Mark read and Mark all read from the tray popover:** every unread row in
   the popover has a **✓ Mark read** button, and the footer a **Mark all read**
   item (enabled while something listed is unread). Both are carried out by the
