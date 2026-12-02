@@ -257,9 +257,9 @@ jobs:
           python3 -c "import json,sys; a=json.load(open(sys.argv[1])); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
 
   # A new vX.Y.Z-dev.N supersedes the earlier prereleases of the same version
-  # line, so their release pages are removed once the packages are in place.
-  # The tags are kept on purpose: next-dev-version reads them as the dev
-  # counter, and reusing a number would hand the updater an older version.
+  # line, so both their release pages and their git tags are removed once the
+  # packages are in place. The dev counter lives in Cargo.toml / package.json,
+  # so only the current active -dev.N tag remains on the repo.
   prune-prereleases:
     name: Prune superseded prereleases
     needs: [packages]
@@ -268,7 +268,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Delete older -dev.N releases for this version line
+      - name: Delete older -dev.N releases and tags for this version line
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -300,11 +300,25 @@ jobs:
                   print(rel['id'])
           PY
           )
-          if [ -z "$ids" ]; then
-            echo "No superseded prereleases to delete"
-            exit 0
-          fi
           for id in $ids; do
             code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/$id")
             echo "Deleted superseded prerelease id $id (HTTP $code)"
+          done
+
+          tags_body=$(mktemp)
+          curl -sS -f -H "$auth" "$API/git/matching-refs/tags/v${base}-dev." -o "$tags_body"
+          old_tags=$(python3 - "$tags_body" "$base" "$current" <<'PY'
+          import json, re, sys
+          refs = json.load(open(sys.argv[1]))
+          base, current = sys.argv[2], int(sys.argv[3])
+          pattern = re.compile(r'^refs/tags/(v' + re.escape(base) + r'-dev\.(\d+))$')
+          for item in refs:
+              match = pattern.match(item.get('ref', ''))
+              if match and int(match.group(2)) < current:
+                  print(match.group(1))
+          PY
+          )
+          for del_tag in $old_tags; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/git/refs/tags/$del_tag")
+            echo "Deleted superseded tag $del_tag (HTTP $code)"
           done

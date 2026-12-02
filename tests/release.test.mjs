@@ -214,23 +214,25 @@ test('parseVersionBranch maps version branch names to SemVer base and rejects no
     assert.equal(parseVersionBranch('2.0.0'), null);
 });
 
-test('nextDevReleaseVersion increments dev.N numerically from existing tags and blocks after stable tag', () => {
-    assert.equal(nextDevReleaseVersion('v2.0', []), '2.0.0-dev.1');
+test('nextDevReleaseVersion increments dev.N from Cargo.toml (with tag floor) and blocks after stable tag', () => {
+    assert.equal(nextDevReleaseVersion('v2.0', '2.0.0', []), '2.0.0-dev.1');
+    assert.equal(nextDevReleaseVersion('v2.0', '2.0.0-dev.3', []), '2.0.0-dev.4');
+    assert.equal(nextDevReleaseVersion('v2.0', '2.0.0-dev.9', []), '2.0.0-dev.10');
     assert.equal(
-        nextDevReleaseVersion('v2.0', ['v1.6.1', 'v2.0.0-dev.1', 'v2.0.0-dev.9', 'v2.0.0-dev.10']),
-        '2.0.0-dev.11',
+        nextDevReleaseVersion('v2.0', '2.0.0-dev.3', ['v2.0.0-dev.5']),
+        '2.0.0-dev.6',
     );
     assert.equal(
-        nextDevReleaseVersion('v2.1', ['v2.0.0', 'v2.0.0-dev.2']),
+        nextDevReleaseVersion('v2.1', '2.0.0-dev.4', ['v2.0.0']),
         '2.1.0-dev.1',
     );
     assert.equal(
-        nextDevReleaseVersion('v2.0.1', ['v2.0.0', 'v2.0.1-dev.3']),
+        nextDevReleaseVersion('v2.0.1', '2.0.1-dev.3', ['v2.0.0']),
         '2.0.1-dev.4',
     );
-    assert.equal(nextDevReleaseVersion('main', ['v2.0.0-dev.1']), null);
+    assert.equal(nextDevReleaseVersion('main', '2.0.0-dev.1', []), null);
     assert.throws(
-        () => nextDevReleaseVersion('v2.0', ['v2.0.0-dev.1', 'v2.0.0']),
+        () => nextDevReleaseVersion('v2.0', '2.0.0-dev.1', ['v2.0.0']),
         /already exists/,
     );
 });
@@ -272,7 +274,9 @@ test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, a
     assert.match(releaseYml, /release-helpers\.mjs verify-tag-version/);
     assert.match(releaseYml, /prune-prereleases:/, 'older -dev.N releases are pruned');
     assert.match(releaseYml, /-X DELETE -H "\$auth" "\$API\/releases\/\$id"/,
-        'pruning deletes release objects, not tags');
+        'pruning deletes superseded release objects');
+    assert.match(releaseYml, /-X DELETE -H "\$auth" "\$API\/git\/refs\/tags\/\$del_tag"/,
+        'pruning also deletes superseded -dev.N tags');
     assert.equal(
         releaseYml.includes('%%-*'),
         false,

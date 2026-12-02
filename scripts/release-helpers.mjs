@@ -19,7 +19,7 @@ export function parseVersionBranch(branchName) {
     return `${major}.${minor}.${patch ?? '0'}`;
 }
 
-export function nextDevReleaseVersion(branchName, existingTags = []) {
+export function nextDevReleaseVersion(branchName, currentVersion = '', existingTags = []) {
     const base = parseVersionBranch(branchName);
     if (!base) return null;
 
@@ -28,8 +28,18 @@ export function nextDevReleaseVersion(branchName, existingTags = []) {
         throw new Error(`Stable tag ${stableTag} already exists; refusing to cut a dev prerelease.`);
     }
 
-    const prefix = `v${base}-dev.`;
     let maxN = 0;
+    if (typeof currentVersion === 'string') {
+        const currentPrefix = `${base}-dev.`;
+        if (currentVersion.startsWith(currentPrefix)) {
+            const suffix = currentVersion.slice(currentPrefix.length);
+            if (/^[1-9]\d*$/.test(suffix)) {
+                maxN = Number.parseInt(suffix, 10);
+            }
+        }
+    }
+
+    const prefix = `v${base}-dev.`;
     for (const tag of existingTags) {
         if (typeof tag !== 'string' || !tag.startsWith(prefix)) continue;
         const suffix = tag.slice(prefix.length);
@@ -111,8 +121,10 @@ if (isMain) {
                     console.log(`HEAD already tagged (${headTags.join(', ') || 'none'}) or marked [skip ci]; skipping dev release.`);
                     writeGitHubOutput('should_release=false\n');
                 } else {
+                    const cargoPath = join(process.cwd(), 'src-tauri', 'Cargo.toml');
+                    const { version: currentVersion } = readCargoPackageInfo(readFileSync(cargoPath, 'utf8'));
                     const allTags = readGitLines(process.cwd(), ['tag', '-l']);
-                    const version = nextDevReleaseVersion(branch, allTags);
+                    const version = nextDevReleaseVersion(branch, currentVersion, allTags);
                     const tag = `v${version}`;
                     console.log(`Computed next dev release for ${branch}: ${tag}`);
                     writeGitHubOutput(`should_release=true\nversion=${version}\ntag=${tag}\n`);
