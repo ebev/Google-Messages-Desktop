@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/v') }}
 
 jobs:
   script-tests:
@@ -109,26 +109,26 @@ jobs:
       - name: Clippy (Windows cross, advisory)
         run: cargo xwin clippy --target x86_64-pc-windows-msvc
 
-  # Semantic-release runs ONLY after the full JS + macOS + Linux + Windows gate
-  # succeeds on GitHub pushes to `main` or `dev` — never on PRs, other branches,
-  # or Gitea. Furthermore, it no-ops until the owner-authorized stable baseline
-  # tag `v2.0.0` exists in HEAD ancestry.
-  semantic-release:
-    name: Semantic Release
+  # Branch-based dev prereleases run ONLY after the full JS + macOS + Linux +
+  # Windows gate succeeds on GitHub pushes to version branches (vX.Y or vX.Y.Z,
+  # e.g. v2.0 -> v2.0.0-dev.1, v2.0.0-dev.2, ...). Never runs on PRs, main,
+  # feature branches, or Gitea.
+  dev-release:
+    name: Dev Prerelease Tag
     needs: [script-tests, rust, windows]
     if: >-
       success() &&
       github.server_url == 'https://github.com' &&
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      startsWith(github.ref, 'refs/heads/v') &&
+      !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
-      released: ${{ steps.release.outputs.released || 'false' }}
-      tag: ${{ steps.release.outputs.tag || '' }}
-      version: ${{ steps.release.outputs.version || '' }}
-      prerelease: ${{ steps.release.outputs.prerelease || 'false' }}
+      released: ${{ steps.next.outputs.should_release || 'false' }}
+      tag: ${{ steps.next.outputs.tag || '' }}
+      version: ${{ steps.next.outputs.version || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,41 +138,39 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Check baseline safety gate
-        id: baseline
-        run: node scripts/release-helpers.mjs check-baseline "${{ github.ref_name }}"
-      - name: Install semantic-release toolchain
-        if: steps.baseline.outputs.allowed == 'true'
-        run: |
-          npm --prefix /tmp/semantic-release install --no-audit --no-fund \
-            semantic-release@24.2.9 \
-            @semantic-release/commit-analyzer@13.0.1 \
-            @semantic-release/release-notes-generator@14.1.1 \
-            @semantic-release/exec@7.1.0 \
-            @semantic-release/git@10.0.1 \
-            @semantic-release/github@11.0.6 \
-            conventional-changelog-conventionalcommits@8.0.0
-      - name: Run semantic-release
-        id: release
-        if: steps.baseline.outputs.allowed == 'true'
+      - name: Compute next dev version from branch name
+        id: next
+        run: node scripts/release-helpers.mjs next-dev-version "${{ github.ref_name }}"
+      - name: Sync manifests and push dev tag
+        if: steps.next.outputs.should_release == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_PATH: /tmp/semantic-release/node_modules
-        run: /tmp/semantic-release/node_modules/.bin/semantic-release
+          TAG: ${{ steps.next.outputs.tag }}
+          VER: ${{ steps.next.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node scripts/sync-version.mjs "$VER"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+            git commit -m "chore(release): $VER [skip ci]"
+          fi
+          git tag "$TAG" HEAD
+          git push origin "HEAD:refs/heads/$BRANCH" "refs/tags/$TAG"
 
   # Tags pushed with GITHUB_TOKEN do not trigger `on: push: tags` workflows in
-  # GitHub Actions, so invoke release-packages directly via workflow_call when
-  # semantic-release actually published a release.
+  # GitHub Actions, so invoke release-packages directly via workflow_call.
   release-packages:
     name: Release packages
-    needs: [semantic-release]
+    needs: [dev-release]
     if: >-
       success() &&
       github.server_url == 'https://github.com' &&
-      needs.semantic-release.outputs.released == 'true' &&
-      needs.semantic-release.outputs.tag != ''
+      needs.dev-release.outputs.released == 'true' &&
+      needs.dev-release.outputs.tag != ''
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
     with:
-      tag: ${{ needs.semantic-release.outputs.tag }}
+      tag: ${{ needs.dev-release.outputs.tag }}

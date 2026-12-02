@@ -19,7 +19,8 @@ const {
 } = await import('../scripts/sync-version.mjs');
 
 const {
-    checkBaselineTag,
+    parseVersionBranch,
+    nextDevReleaseVersion,
     isPrereleaseVersion,
     verifyTagMatchesCargoVersion,
     formatReleaseOutputs,
@@ -200,57 +201,38 @@ test('formatReleaseOutputs validates tag/version consistency and reports prerele
     assert.throws(() => formatReleaseOutputs('bad-tag', '2.0.1', ''));
 });
 
-test('checkBaselineTag blocks semantic-release until owner-authorized v2.0.0 tag exists in HEAD ancestry', (t) => {
-    const repo = mkdtempSync(join(tmpdir(), 'gm-v31-git-'));
-    t.after(() => rmSync(repo, { recursive: true, force: true }));
+test('parseVersionBranch maps version branch names to SemVer base and rejects non-version branches', () => {
+    assert.equal(parseVersionBranch('v2.0'), '2.0.0');
+    assert.equal(parseVersionBranch('v2.1'), '2.1.0');
+    assert.equal(parseVersionBranch('v2.0.1'), '2.0.1');
+    assert.equal(parseVersionBranch('v10.2.3'), '10.2.3');
+    assert.equal(parseVersionBranch('main'), null);
+    assert.equal(parseVersionBranch('dev'), null);
+    assert.equal(parseVersionBranch('kiro/v31b'), null);
+    assert.equal(parseVersionBranch('v2'), null);
+    assert.equal(parseVersionBranch('v2.0-foo'), null);
+    assert.equal(parseVersionBranch('2.0.0'), null);
+});
 
-    git(repo, ['init', '-b', 'main']);
-    writeFileSync(join(repo, 'README.md'), 'init\n', 'utf8');
-    git(repo, ['add', 'README.md']);
-    git(repo, ['commit', '-m', 'chore: initial 2.0.0 candidate']);
-
-    // Historical unrelated tags must NOT unlock semantic-release
-    git(repo, ['tag', '2.1.0-beta.1']);
-    git(repo, ['tag', 'snapshots']);
-    const before = checkBaselineTag(repo);
-    assert.equal(before.allowed, false, 'no-op while v2.0.0 baseline tag does not exist');
-    assert.equal(checkBaselineTag(repo, undefined, 'dev').allowed, false, 'dev also no-ops without v2.0.0 or v2.0.0-dev.1');
-
-    // Tagging v2.0.0-dev.1 unlocks dev prereleases while keeping main gated until v2.0.0
-    git(repo, ['checkout', '-b', 'dev-pre']);
-    git(repo, ['tag', 'v2.0.0-dev.1']);
-    assert.equal(checkBaselineTag(repo, undefined, 'dev').allowed, true, 'dev allowed once v2.0.0-dev.1 is in ancestry');
-    assert.equal(checkBaselineTag(repo, undefined, 'main').allowed, false, 'main remains gated until v2.0.0 exists');
-    git(repo, ['checkout', 'main']);
-
-    // Create an unmerged branch before v2.0.0 is tagged on main
-    git(repo, ['checkout', '-b', 'stale-dev']);
-    writeFileSync(join(repo, 'README.md'), 'stale\n', 'utf8');
-    git(repo, ['add', 'README.md']);
-    git(repo, ['commit', '-m', 'fix: stale branch change']);
-
-    // Tag v2.0.0 on main (not an ancestor of stale-dev)
-    git(repo, ['checkout', 'main']);
-    writeFileSync(join(repo, 'README.md'), 'v2.0.0\n', 'utf8');
-    git(repo, ['add', 'README.md']);
-    git(repo, ['commit', '-m', 'chore: finalize v2.0.0']);
-    git(repo, ['tag', 'v2.0.0']);
-
-    const onMainAtTag = checkBaselineTag(repo);
-    assert.equal(onMainAtTag.allowed, true, 'allowed on main once v2.0.0 exists');
-
-    // Branch dev from v2.0.0 and add a fix commit
-    git(repo, ['checkout', '-b', 'dev']);
-    writeFileSync(join(repo, 'README.md'), 'v2.0.1-dev.1\n', 'utf8');
-    git(repo, ['add', 'README.md']);
-    git(repo, ['commit', '-m', 'fix: first dev fix after v2.0.0']);
-    const onDevAfterTag = checkBaselineTag(repo);
-    assert.equal(onDevAfterTag.allowed, true, 'allowed on dev when v2.0.0 is in ancestry');
-
-    // Stale branch without v2.0.0 in ancestry stays blocked
-    git(repo, ['checkout', 'stale-dev']);
-    const onStaleDev = checkBaselineTag(repo);
-    assert.equal(onStaleDev.allowed, false, 'blocked when v2.0.0 is not an ancestor of HEAD');
+test('nextDevReleaseVersion increments dev.N numerically from existing tags and blocks after stable tag', () => {
+    assert.equal(nextDevReleaseVersion('v2.0', []), '2.0.0-dev.1');
+    assert.equal(
+        nextDevReleaseVersion('v2.0', ['v1.6.1', 'v2.0.0-dev.1', 'v2.0.0-dev.9', 'v2.0.0-dev.10']),
+        '2.0.0-dev.11',
+    );
+    assert.equal(
+        nextDevReleaseVersion('v2.1', ['v2.0.0', 'v2.0.0-dev.2']),
+        '2.1.0-dev.1',
+    );
+    assert.equal(
+        nextDevReleaseVersion('v2.0.1', ['v2.0.0', 'v2.0.1-dev.3']),
+        '2.0.1-dev.4',
+    );
+    assert.equal(nextDevReleaseVersion('main', ['v2.0.0-dev.1']), null);
+    assert.throws(
+        () => nextDevReleaseVersion('v2.0', ['v2.0.0-dev.1', 'v2.0.0']),
+        /already exists/,
+    );
 });
 
 test('NSIS template upgrades newer versions in place without uninstall and blocks downgrades', () => {
@@ -273,42 +255,15 @@ test('NSIS template upgrades newer versions in place without uninstall and block
         'pinned Tauri template retains its MIT license notice');
 });
 
-test('semantic-release config and GitHub Actions workflows enforce branch, gate, tag, and snapshot rules', () => {
-    const releaserc = JSON.parse(readFileSync(join(ROOT, '.releaserc.json'), 'utf8'));
-    assert.deepEqual(releaserc.branches, [
-        'main',
-        { name: 'dev', channel: 'dev', prerelease: 'dev' },
-    ]);
-    assert.equal(releaserc.tagFormat, 'v${version}');
-
-    const pluginNames = releaserc.plugins.map((p) => (Array.isArray(p) ? p[0] : p));
-    assert.ok(pluginNames.includes('@semantic-release/commit-analyzer'));
-    assert.ok(pluginNames.includes('@semantic-release/release-notes-generator'));
-    assert.ok(pluginNames.includes('@semantic-release/exec'));
-    assert.ok(pluginNames.includes('@semantic-release/git'));
-    assert.ok(pluginNames.includes('@semantic-release/github'));
-
-    const analyzer = releaserc.plugins.find((p) => Array.isArray(p) && p[0] === '@semantic-release/commit-analyzer');
-    assert.equal(analyzer[1].preset, 'conventionalcommits');
-
-    const gitPlugin = releaserc.plugins.find((p) => Array.isArray(p) && p[0] === '@semantic-release/git');
-    for (const asset of [
-        'package.json',
-        'package-lock.json',
-        'src-tauri/Cargo.toml',
-        'src-tauri/Cargo.lock',
-        'src-tauri/tauri.conf.json',
-    ]) {
-        assert.ok(gitPlugin[1].assets.includes(asset), `@semantic-release/git includes ${asset}`);
-    }
+test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, and snapshot rules', () => {
+    assert.equal(existsSync(join(ROOT, '.releaserc.json')), false, '.releaserc.json is removed');
 
     const ciYml = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
     assert.match(ciYml, /needs:\s*\[script-tests,\s*rust,\s*windows\]/);
     assert.match(ciYml, /github\.server_url == 'https:\/\/github\.com'/);
     assert.match(ciYml, /github\.event_name == 'push'/);
-    assert.match(ciYml, /refs\/heads\/main/);
-    assert.match(ciYml, /refs\/heads\/dev/);
-    assert.match(ciYml, /release-helpers\.mjs check-baseline/);
+    assert.match(ciYml, /startsWith\(github\.ref,\s*'refs\/heads\/v'\)/);
+    assert.match(ciYml, /release-helpers\.mjs next-dev-version/);
     assert.match(ciYml, /uses:\s*\.\/\.github\/workflows\/release\.yml/);
 
     const releaseYml = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');

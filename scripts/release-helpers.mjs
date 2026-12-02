@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Release workflow helpers:
-//   - check-baseline: blocks semantic-release until owner-authorized v2.0.0 tag exists in HEAD ancestry
+//   - parseVersionBranch / nextDevReleaseVersion: map version branches (v2.0, v2.0.1, v2.1) to vX.Y.Z-dev.N
+//   - next-dev-version: CI helper that computes the next dev tag from branch name + existing git tags
 //   - verify-tag-version: enforces exact full SemVer match between tag (minus one leading 'v') and Cargo.toml
-//   - record-output: validates and emits GitHub Actions outputs when semantic-release publishes a release
+//   - record-output: validates and emits GitHub Actions outputs
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -10,8 +11,35 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readCargoPackageInfo, validateSemver } from './sync-version.mjs';
 
-export const BASELINE_TAG = 'v2.0.0';
-export const DEV_BASELINE_TAG = 'v2.0.0-dev.1';
+export function parseVersionBranch(branchName) {
+    if (typeof branchName !== 'string') return null;
+    const match = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/.exec(branchName.trim());
+    if (!match) return null;
+    const [, major, minor, patch] = match;
+    return `${major}.${minor}.${patch ?? '0'}`;
+}
+
+export function nextDevReleaseVersion(branchName, existingTags = []) {
+    const base = parseVersionBranch(branchName);
+    if (!base) return null;
+
+    const stableTag = `v${base}`;
+    if (existingTags.includes(stableTag)) {
+        throw new Error(`Stable tag ${stableTag} already exists; refusing to cut a dev prerelease.`);
+    }
+
+    const prefix = `v${base}-dev.`;
+    let maxN = 0;
+    for (const tag of existingTags) {
+        if (typeof tag !== 'string' || !tag.startsWith(prefix)) continue;
+        const suffix = tag.slice(prefix.length);
+        if (!/^[1-9]\d*$/.test(suffix)) continue;
+        const n = Number.parseInt(suffix, 10);
+        if (n > maxN) maxN = n;
+    }
+
+    return `${base}-dev.${maxN + 1}`;
+}
 
 export function isPrereleaseVersion(version) {
     const valid = validateSemver(version);
@@ -53,37 +81,9 @@ export function formatReleaseOutputs(tag, version, channel = '') {
     ].join('\n') + '\n';
 }
 
-function runGit(cwd, args) {
-    try {
-        execFileSync('git', args, { cwd, stdio: 'ignore' });
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-export function checkBaselineTag(
-    cwd = process.cwd(),
-    baselineTag = BASELINE_TAG,
-    branch = '',
-) {
-    const candidates = branch === 'dev' && baselineTag === BASELINE_TAG
-        ? [BASELINE_TAG, DEV_BASELINE_TAG]
-        : [baselineTag];
-    for (const tag of candidates) {
-        const ref = `refs/tags/${tag}`;
-        if (runGit(cwd, ['rev-parse', '-q', '--verify', ref]) &&
-            runGit(cwd, ['merge-base', '--is-ancestor', ref, 'HEAD'])) {
-            return {
-                allowed: true,
-                reason: `Baseline tag ${tag} verified in HEAD ancestry.`,
-            };
-        }
-    }
-    return {
-        allowed: false,
-        reason: `Baseline tag ${candidates.join(' or ')} is not in HEAD ancestry; semantic-release is a no-op until tagged.`,
-    };
+function readGitLines(cwd, args) {
+    const out = execFileSync('git', args, { cwd, encoding: 'utf8' });
+    return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
 
 function writeGitHubOutput(lines) {
@@ -97,11 +97,27 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(imp
 if (isMain) {
     const [, , cmd, ...args] = process.argv;
     try {
-        if (cmd === 'check-baseline') {
-            const [branchArg] = args;
-            const res = checkBaselineTag(process.cwd(), BASELINE_TAG, branchArg || process.env.GITHUB_REF_NAME || '');
-            console.log(res.reason);
-            writeGitHubOutput(`allowed=${res.allowed}\n`);
+        if (cmd === 'next-dev-version') {
+            const branch = args[0] || process.env.GITHUB_REF_NAME || '';
+            const base = parseVersionBranch(branch);
+            if (!base) {
+                console.log(`Branch ${JSON.stringify(branch)} is not a version branch (vX.Y or vX.Y.Z); skipping dev release.`);
+                writeGitHubOutput('should_release=false\n');
+            } else {
+                const headTags = readGitLines(process.cwd(), ['tag', '--points-at', 'HEAD']);
+                const alreadyTagged = headTags.some((t) => t === `v${base}` || t.startsWith(`v${base}-dev.`));
+                const commitMsg = execFileSync('git', ['log', '-1', '--pretty=%B'], { cwd: process.cwd(), encoding: 'utf8' });
+                if (alreadyTagged || commitMsg.includes('[skip ci]')) {
+                    console.log(`HEAD already tagged (${headTags.join(', ') || 'none'}) or marked [skip ci]; skipping dev release.`);
+                    writeGitHubOutput('should_release=false\n');
+                } else {
+                    const allTags = readGitLines(process.cwd(), ['tag', '-l']);
+                    const version = nextDevReleaseVersion(branch, allTags);
+                    const tag = `v${version}`;
+                    console.log(`Computed next dev release for ${branch}: ${tag}`);
+                    writeGitHubOutput(`should_release=true\nversion=${version}\ntag=${tag}\n`);
+                }
+            }
         } else if (cmd === 'verify-tag-version') {
             const [rawTag, cargoTomlPath] = args;
             const cargoPath = cargoTomlPath || join(process.cwd(), 'src-tauri', 'Cargo.toml');
@@ -120,7 +136,7 @@ if (isMain) {
             console.log(payload.trim());
         } else {
             throw new Error(
-                `Unknown subcommand: ${JSON.stringify(cmd)}. Expected check-baseline, verify-tag-version, or record-output.`,
+                `Unknown subcommand: ${JSON.stringify(cmd)}. Expected next-dev-version, verify-tag-version, or record-output.`,
             );
         }
     } catch (err) {
