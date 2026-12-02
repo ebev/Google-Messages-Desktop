@@ -52,7 +52,14 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - name: Install npm dependencies
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
       # Same packages as scripts/setup-dev.sh installs on apt-based distros.
       - name: Install Linux build dependencies
         if: matrix.os == 'ubuntu-latest'
