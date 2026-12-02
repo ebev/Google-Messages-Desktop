@@ -214,6 +214,14 @@ test('checkBaselineTag blocks semantic-release until owner-authorized v2.0.0 tag
     git(repo, ['tag', 'snapshots']);
     const before = checkBaselineTag(repo);
     assert.equal(before.allowed, false, 'no-op while v2.0.0 baseline tag does not exist');
+    assert.equal(checkBaselineTag(repo, undefined, 'dev').allowed, false, 'dev also no-ops without v2.0.0 or v2.0.0-dev.1');
+
+    // Tagging v2.0.0-dev.1 unlocks dev prereleases while keeping main gated until v2.0.0
+    git(repo, ['checkout', '-b', 'dev-pre']);
+    git(repo, ['tag', 'v2.0.0-dev.1']);
+    assert.equal(checkBaselineTag(repo, undefined, 'dev').allowed, true, 'dev allowed once v2.0.0-dev.1 is in ancestry');
+    assert.equal(checkBaselineTag(repo, undefined, 'main').allowed, false, 'main remains gated until v2.0.0 exists');
+    git(repo, ['checkout', 'main']);
 
     // Create an unmerged branch before v2.0.0 is tagged on main
     git(repo, ['checkout', '-b', 'stale-dev']);

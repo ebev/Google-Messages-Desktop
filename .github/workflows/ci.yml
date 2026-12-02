@@ -138,9 +138,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Check v2.0.0 baseline safety gate
+      - name: Check baseline safety gate
         id: baseline
-        run: node scripts/release-helpers.mjs check-baseline
+        run: node scripts/release-helpers.mjs check-baseline "${{ github.ref_name }}"
       - name: Install semantic-release toolchain
         if: steps.baseline.outputs.allowed == 'true'
         run: |

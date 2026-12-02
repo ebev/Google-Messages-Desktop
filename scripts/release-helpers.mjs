@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { readCargoPackageInfo, validateSemver } from './sync-version.mjs';
 
 export const BASELINE_TAG = 'v2.0.0';
+export const DEV_BASELINE_TAG = 'v2.0.0-dev.1';
 
 export function isPrereleaseVersion(version) {
     const valid = validateSemver(version);
@@ -61,23 +62,27 @@ function runGit(cwd, args) {
     }
 }
 
-export function checkBaselineTag(cwd = process.cwd(), baselineTag = BASELINE_TAG) {
-    const ref = `refs/tags/${baselineTag}`;
-    if (!runGit(cwd, ['rev-parse', '-q', '--verify', ref])) {
-        return {
-            allowed: false,
-            reason: `Baseline tag ${baselineTag} does not exist yet; semantic-release is a no-op until the owner tags ${baselineTag}.`,
-        };
-    }
-    if (!runGit(cwd, ['merge-base', '--is-ancestor', ref, 'HEAD'])) {
-        return {
-            allowed: false,
-            reason: `Baseline tag ${baselineTag} is not an ancestor of HEAD; semantic-release is a no-op on this branch.`,
-        };
+export function checkBaselineTag(
+    cwd = process.cwd(),
+    baselineTag = BASELINE_TAG,
+    branch = process.env.GITHUB_REF_NAME || '',
+) {
+    const candidates = branch === 'dev' && baselineTag === BASELINE_TAG
+        ? [BASELINE_TAG, DEV_BASELINE_TAG]
+        : [baselineTag];
+    for (const tag of candidates) {
+        const ref = `refs/tags/${tag}`;
+        if (runGit(cwd, ['rev-parse', '-q', '--verify', ref]) &&
+            runGit(cwd, ['merge-base', '--is-ancestor', ref, 'HEAD'])) {
+            return {
+                allowed: true,
+                reason: `Baseline tag ${tag} verified in HEAD ancestry.`,
+            };
+        }
     }
     return {
-        allowed: true,
-        reason: `Baseline tag ${baselineTag} verified in HEAD ancestry.`,
+        allowed: false,
+        reason: `Baseline tag ${candidates.join(' or ')} is not in HEAD ancestry; semantic-release is a no-op until tagged.`,
     };
 }
 
@@ -93,7 +98,8 @@ if (isMain) {
     const [, , cmd, ...args] = process.argv;
     try {
         if (cmd === 'check-baseline') {
-            const res = checkBaselineTag(process.cwd());
+            const [branchArg] = args;
+            const res = checkBaselineTag(process.cwd(), BASELINE_TAG, branchArg || process.env.GITHUB_REF_NAME || '');
             console.log(res.reason);
             writeGitHubOutput(`allowed=${res.allowed}\n`);
         } else if (cmd === 'verify-tag-version') {
