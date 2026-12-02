@@ -255,3 +255,56 @@ jobs:
             cat "$resp"; exit 1
           fi
           python3 -c "import json,sys; a=json.load(open(sys.argv[1])); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
+
+  # A new vX.Y.Z-dev.N supersedes the earlier prereleases of the same version
+  # line, so their release pages are removed once the packages are in place.
+  # The tags are kept on purpose: next-dev-version reads them as the dev
+  # counter, and reusing a number would hand the updater an older version.
+  prune-prereleases:
+    name: Prune superseded prereleases
+    needs: [packages]
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete older -dev.N releases for this version line
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: https://api.github.com/repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-${REF#refs/tags/}}"
+          if [[ ! "$tag" =~ ^v(.+)-dev\.([0-9]+)$ ]]; then
+            echo "$tag is not a -dev.N prerelease; nothing to prune"
+            exit 0
+          fi
+          base="${BASH_REMATCH[1]}"
+          current="${BASH_REMATCH[2]}"
+          echo "Pruning superseded v$base-dev.N releases before dev.$current"
+
+          auth="Authorization: Bearer $TOKEN"
+          body=$(mktemp)
+          curl -sS -f -H "$auth" "$API/releases?per_page=100" -o "$body"
+          ids=$(python3 - "$body" "$base" "$current" <<'PY'
+          import json, re, sys
+          releases = json.load(open(sys.argv[1]))
+          base, current = sys.argv[2], int(sys.argv[3])
+          pattern = re.compile(r'^v' + re.escape(base) + r'-dev\.(\d+)$')
+          for rel in releases:
+              match = pattern.match(rel.get('tag_name', ''))
+              if match and int(match.group(1)) < current:
+                  print(rel['id'])
+          PY
+          )
+          if [ -z "$ids" ]; then
+            echo "No superseded prereleases to delete"
+            exit 0
+          fi
+          for id in $ids; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/$id")
+            echo "Deleted superseded prerelease id $id (HTTP $code)"
+          done

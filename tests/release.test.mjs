@@ -270,6 +270,9 @@ test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, a
     assert.match(releaseYml, /tags:\s*\['v\*'\]/);
     assert.match(releaseYml, /workflow_call:/);
     assert.match(releaseYml, /release-helpers\.mjs verify-tag-version/);
+    assert.match(releaseYml, /prune-prereleases:/, 'older -dev.N releases are pruned');
+    assert.match(releaseYml, /-X DELETE -H "\$auth" "\$API\/releases\/\$id"/,
+        'pruning deletes release objects, not tags');
     assert.equal(
         releaseYml.includes('%%-*'),
         false,
