@@ -271,6 +271,7 @@ test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, a
     const releaseYml = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
     assert.match(releaseYml, /tags:\s*\['v\*'\]/);
     assert.match(releaseYml, /workflow_call:/);
+    assert.match(releaseYml, /workflow_dispatch:/, 'packaging can be re-run for an existing tag');
     assert.match(releaseYml, /release-helpers\.mjs verify-tag-version/);
     assert.match(releaseYml, /prune-prereleases:/, 'older -dev.N releases are pruned');
     assert.match(releaseYml, /-X DELETE -H "\$auth" "\$API\/releases\/\$id"/,

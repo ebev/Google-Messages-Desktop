@@ -8,6 +8,9 @@ name: release-packages
 # - `workflow_call` (called by ci.yml immediately after semantic-release creates
 #   a `vX.Y.Z` or `vX.Y.Z-dev.N` tag and GitHub release, since GITHUB_TOKEN tag
 #   pushes do not fire `on: push: tags`)
+# - `workflow_dispatch` with a `tag` input, to re-run packaging for a tag that is
+#   already published (e.g. a matrix leg GitHub cancelled). Uploads are
+#   idempotent: a same-named asset is deleted before the replacement is posted.
 #
 # GitHub primary: the repo's primary CI lives on GitHub; Gitea receives this
 # repo as a backup mirror and has no native Windows runner, so every job is
@@ -24,6 +27,12 @@ on:
     inputs:
       tag:
         description: 'Release tag to build and attach packages for (e.g. v2.0.1 or v2.0.1-dev.1)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to (re)build packages for (e.g. v2.0.0)'
         required: true
         type: string
 
