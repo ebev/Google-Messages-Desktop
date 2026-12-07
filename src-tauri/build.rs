@@ -51,6 +51,23 @@ fn git_short_sha() -> String {
     }
 }
 
+fn git_commit_date() -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%cs", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let date = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let b = date.as_bytes();
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        Some(date)
+    } else {
+        None
+    }
+}
+
 fn emit_build_identity() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
@@ -94,7 +111,10 @@ fn emit_build_identity() {
     }
 
     println!("cargo:rustc-env=GIT_SHA={}", git_short_sha());
-    println!("cargo:rustc-env=BUILD_DATE={}", current_utc_date());
+    println!(
+        "cargo:rustc-env=BUILD_DATE={}",
+        git_commit_date().unwrap_or_else(current_utc_date)
+    );
 }
 
 fn main() {

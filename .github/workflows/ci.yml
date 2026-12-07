@@ -154,6 +154,7 @@ jobs:
           TAG: ${{ steps.next.outputs.tag }}
           VER: ${{ steps.next.outputs.version }}
           BRANCH: ${{ github.ref_name }}
+          TZ: America/Chicago
         run: |
           set -euo pipefail
           node scripts/sync-version.mjs "$VER"
