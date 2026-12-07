@@ -279,6 +279,16 @@ test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, a
     assert.match(releaseYml, /-X DELETE -H "\$auth" "\$API\/git\/refs\/tags\/\$del_tag"/,
         'pruning also deletes superseded -dev.N tags');
     assert.equal(
+        /json\.load\(open\(sys\.argv\[1\]\)\)/.test(releaseYml),
+        false,
+        'JSON reads must specify encoding=utf-8; Windows defaults to cp1252 and chokes on non-ASCII release notes',
+    );
+    assert.equal(
+        releaseYml.includes('json.load(sys.stdin)'),
+        false,
+        'stdin JSON must be decoded as UTF-8 bytes, not the platform locale',
+    );
+    assert.equal(
         releaseYml.includes('%%-*'),
         false,
         'release.yml must NOT strip prerelease suffix when matching tag to Cargo.toml',

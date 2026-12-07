@@ -225,7 +225,7 @@ jobs:
           esac
           # The release id — GitHub pretty-prints ("id": 123), so parse JSON
           # rather than grepping compact Gitea-style output.
-          id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['id'])" "$resp")
+          id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['id'])" "$resp")
           if [ -z "$id" ]; then
             echo "Could not read release id from response:"
             cat "$resp"
@@ -237,7 +237,7 @@ jobs:
             name=$(target_name "$f")
             # Re-upload safety: delete any existing asset with the same name,
             # so a re-run replaces packages instead of failing on a duplicate.
-            del_ids=$(curl -sS -H "$auth" "$API/releases/$id/assets?per_page=100" | python3 -c "import json,sys; asset_name=sys.argv[1]; print('\n'.join(str(a['id']) for a in json.load(sys.stdin) if a.get('name')==asset_name))" "$name")
+            del_ids=$(curl -sS -H "$auth" "$API/releases/$id/assets?per_page=100" | python3 -c "import json,sys; asset_name=sys.argv[1]; print('\n'.join(str(a['id']) for a in json.loads(sys.stdin.buffer.read().decode('utf-8')) if a.get('name')==asset_name))" "$name")
             for aid in $del_ids; do
               code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/assets/$aid")
               echo "Deleted stale asset id $aid (HTTP $code)"
@@ -263,7 +263,7 @@ jobs:
             echo "Asset listing failed (HTTP $code):"
             cat "$resp"; exit 1
           fi
-          python3 -c "import json,sys; a=json.load(open(sys.argv[1])); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
+          python3 -c "import json,sys; a=json.load(open(sys.argv[1], encoding='utf-8')); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
 
   # A new vX.Y.Z-dev.N supersedes the earlier prereleases of the same version
   # line, so both their release pages and their git tags are removed once the
@@ -300,7 +300,7 @@ jobs:
           curl -sS -f -H "$auth" "$API/releases?per_page=100" -o "$body"
           ids=$(python3 - "$body" "$base" "$current" <<'PY'
           import json, re, sys
-          releases = json.load(open(sys.argv[1]))
+          releases = json.load(open(sys.argv[1], encoding='utf-8'))
           base, current = sys.argv[2], int(sys.argv[3])
           pattern = re.compile(r'^v' + re.escape(base) + r'-dev\.(\d+)$')
           for rel in releases:
@@ -318,7 +318,7 @@ jobs:
           curl -sS -f -H "$auth" "$API/git/matching-refs/tags/v${base}-dev." -o "$tags_body"
           old_tags=$(python3 - "$tags_body" "$base" "$current" <<'PY'
           import json, re, sys
-          refs = json.load(open(sys.argv[1]))
+          refs = json.load(open(sys.argv[1], encoding='utf-8'))
           base, current = sys.argv[2], int(sys.argv[3])
           pattern = re.compile(r'^refs/tags/(v' + re.escape(base) + r'-dev\.(\d+))$')
           for item in refs:
