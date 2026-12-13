@@ -820,6 +820,28 @@ test('the popover does not offer a reply when two conversations share a name', (
     assert.ok(alice.every((c) => c.canReply === false));
 });
 
+test('the popover offers a reply on same-name rows that carry distinct links', (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    page.document.querySelector('#carol [data-e2e-conversation-name]').textContent = 'Alice';
+    addConversationLinks(page);
+    page.sync();
+    const alice = last(page, 'set_recent_conversations').conversations.filter((c) => c.title === 'Alice');
+    assert.deepEqual(alice.map((c) => c.href), ['/web/conversations/alice', '/web/conversations/carol']);
+    assert.ok(alice.every((c) => c.canReply === true), 'each row is identified by its own link');
+});
+
+test('a popover reply resolves by href when two conversations share a title', async (t) => {
+    const page = loadPage({ title: '(2) Messages', unread: ['alice', 'carol'] });
+    t.after(page.close);
+    page.document.querySelector('#carol [data-e2e-conversation-name]').textContent = 'Alice';
+    addConversationLinks(page);
+    addConversationUi(page);
+    const sent = await page.window.__gmPopoverAction('Alice', 'reply', 'see you', '/web/conversations/carol');
+    assert.equal(sent, true);
+    assert.equal(selectedId(page), 'carol', 'the href-matched conversation received the reply');
+});
+
 test('a reply from the popover is sent and its outcome reported back', async (t) => {
     const page = loadPage();
     t.after(page.close);

@@ -699,3 +699,24 @@ test('pending mark_read completion matches on href despite empty or drifted titl
     assert.equal(statusText(p), 'Marked as read');
     assert.equal(p.document.getElementById('status').className, 'ok');
 });
+
+test('a reply to one of two identically named conversations carries that row href', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Aylin', snippet: 'one', time: '1 min', unread: false, canReply: true, href: '/web/conversations/dm' },
+            { title: 'Aylin', snippet: 'group', time: '2 min', unread: false, canReply: true, href: '/web/conversations/group' },
+        ],
+    });
+    t.after(p.close);
+    assert.equal(p.cards()[0].querySelector('.note'), null,
+        'no ambiguity note when each row carries its own link');
+    p.cards()[1].dispatchEvent(new p.window.MouseEvent('click', { bubbles: true }));
+    p.type('see you');
+    p.key('Enter', p.input());
+    assert.deepEqual(p.sent('popover_action').at(-1), {
+        title: 'Aylin',
+        action: 'reply',
+        text: 'see you',
+        href: '/web/conversations/group',
+    });
+});
