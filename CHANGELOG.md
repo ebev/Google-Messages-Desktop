@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Conversations that share a display name no longer block replies from the
+  tray popover.** A contact and a group thread can both read as the same name
+  in the sidebar, and the popover matched rows by that name alone, so it
+  refused to reply and claimed "more than one conversation is named …" even
+  though each row carries its own `/web/conversations/<id>` link. Rows are now
+  identified by their link wherever one exists: reply, open, mark-read and the
+  selection/draft state all resolve to the exact conversation clicked, and the
+  name is only a fallback for rows without a link. The notification reply
+  button still requires an unambiguous title, since a notification carries no
+  link.
+
 ## [2.0.0] - 2026-12-02
 
 ### Changed
