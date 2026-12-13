@@ -1023,7 +1023,9 @@
         if (!conv || pending) return;
         const href = conv.href || '';
         if (action === 'open') {
-          invoke('popover_action', { title: conv.title, action: 'open', text: '' }).catch(function () {});
+          const openArgs = { title: conv.title, action: 'open', text: '' };
+          if (href) openArgs.href = href;
+          invoke('popover_action', openArgs).catch(function () {});
           return;
         }
         pending = { title: conv.title, href: href, action: action, text: text };
@@ -1033,7 +1035,8 @@
           finishAction(false, 'No response from Messages. Open it to check.');
         }, ACTION_TIMEOUT_MS);
         const args = { title: conv.title, action: action, text: text };
-        if (action === 'mark_read' && href) args.href = href;
+        // The row's link identifies it when two conversations share a name.
+        if (href) args.href = href;
         invoke('popover_action', args).catch(function () {
           finishAction(false, 'Could not reach Messages.');
         });

@@ -1083,6 +1083,21 @@
         return openConversationRow(rows[0], title);
     }
 
+    // Opens the one sidebar row whose link has this address. Unlike the title
+    // lookup above this stays correct when two conversations (say a 1:1 chat
+    // and a group thread) display the same name.
+    function openConversationByHref(href) {
+        const row = findConversationRowByHref(href);
+        if (!row) return Promise.resolve(null);
+        return openConversationRow(row, '');
+    }
+
+    // The row's link identifies the conversation; the title is only a fallback
+    // for rows that carry no link.
+    function openConversation(title, href) {
+        return href ? openConversationByHref(href) : openConversationByTitle(title);
+    }
+
     // Opens this sidebar row's conversation (clicking it, as the user would)
     // and resolves to the row once the page is showing it, or to null if that
     // cannot be confirmed within the timeout. With a title, the row must
@@ -1109,10 +1124,10 @@
     }
 
     // Resolves to true if the message was sent.
-    function replyToConversation(title, text) {
+    function replyToConversation(title, text, href) {
         const message = String(text || '').trim();
         if (!message) return Promise.resolve(false);
-        return openConversationByTitle(title).then(function (row) {
+        return openConversation(title, href).then(function (row) {
             if (!row) return reportActionFailure(title, message, 'conversation not found or not confirmed');
             return waitFor(findComposeBox, ACTION_TIMEOUT_MS).then(function (box) {
                 if (!box) return reportActionFailure(title, message, 'no message box');
@@ -1132,8 +1147,8 @@
     }
 
     // Opening the conversation is what marks it read. Resolves to true if it opened.
-    function markConversationRead(title) {
-        return openConversationByTitle(title).then(function (row) {
+    function markConversationRead(title, href) {
+        return openConversation(title, href).then(function (row) {
             if (!row) return reportActionFailure(title, '', 'conversation not found or not confirmed');
             scheduleBadgeSync();
             return true;
@@ -1501,9 +1516,12 @@
     function readRecentConversations() {
         const items = document.querySelectorAll('mws-conversation-list-item');
         const titleCounts = new Map();
+        const hrefCounts = new Map();
         for (let i = 0; i < items.length; i++) {
             const title = getConversationTitle(items[i]);
             if (title) titleCounts.set(title, (titleCounts.get(title) || 0) + 1);
+            const href = getConversationHref(items[i]);
+            if (href) hrefCounts.set(href, (hrefCounts.get(href) || 0) + 1);
         }
         const list = [];
         for (let i = 0; i < items.length && list.length < RECENT_CONVERSATION_LIMIT; i++) {
@@ -1511,14 +1529,19 @@
             const title = getConversationTitle(el);
             const snippet = getConversationSnippet(el);
             if (!title) continue;
+            const href = getConversationHref(el);
             list.push({
                 title: title,
                 snippet: snippet,
                 photo: getConversationPhoto(el),
                 time: getConversationTime(el),
                 unread: isConversationItemUnread(el),
-                canReply: titleCounts.get(title) === 1,
-                href: getConversationHref(el)
+                // A row whose link is unique is acted on by link, so a group
+                // thread that shows the same name as a 1:1 chat no longer
+                // blocks replying to that person. Rows without a link still
+                // need the title to be unique.
+                canReply: href ? hrefCounts.get(href) === 1 : titleCounts.get(title) === 1,
+                href: href
             });
         }
         return list;
@@ -1676,9 +1699,9 @@
     // detail of what was done for the actions that have one.
     function handlePopoverAction(title, action, text, href) {
         let done;
-        if (action === 'reply') done = replyToConversation(title, text);
-        else if (action === 'read') done = markConversationRead(title);
-        else if (action === 'open') done = openConversationByTitle(title).then(function (row) { return !!row; });
+        if (action === 'reply') done = replyToConversation(title, text, href);
+        else if (action === 'read') done = markConversationRead(title, href);
+        else if (action === 'open') done = openConversation(title, href).then(function (row) { return !!row; });
         else if (action === 'mark_read') done = markConversationReadQuietly(title, href);
         else if (action === 'mark_all_read') done = markAllConversationsRead();
         else if (action === 'use_here') done = Promise.resolve(useSessionHere());
