@@ -79,14 +79,27 @@ jobs:
       - name: Build (Linux deb/rpm)
         if: matrix.os == 'ubuntu-latest'
         run: npm run tauri build -- -b deb,rpm
+        env:
+          # createUpdaterArtifacts is on; the bundler refuses to finish
+          # without a signing key, even for a diagnostic build.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
       # Native Windows runners; see release.yml for the WoA emulation note.
       - name: Build (Windows nsis)
         if: matrix.os == 'windows-latest'
         run: npm run tauri build -- -b nsis --target ${{ matrix.tarch }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
       # Ad-hoc signed (signingIdentity "-" in tauri.conf.json), not notarized.
+      # Updater tarball also built here (dmg,app) so the updater has a
+      # consumable artifact; release.yml uploads it.
       - name: Build (macOS dmg)
         if: matrix.os == 'macos-latest'
-        run: npm run tauri build -- -b dmg
+        run: npm run tauri build -- -b dmg,app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
 
       - name: Stage build artifacts
         shell: bash
@@ -106,6 +119,7 @@ jobs:
               ;;
             macos-latest)
               cp src-tauri/target/release/bundle/dmg/*.dmg staged-artifacts/
+              cp src-tauri/target/release/bundle/macos/*.app.tar.gz staged-artifacts/ 2>/dev/null || true
               ;;
             *) echo "Unknown matrix.os: $OS"; exit 1 ;;
           esac
