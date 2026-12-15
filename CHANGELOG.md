@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **In-app update install on Windows and macOS (`tauri-plugin-updater`).**
+  When **Check for updates** (or the launch check) finds a newer release,
+  Settings → **Updates** now offers **Install update** instead of
+  **Download**. It works on both channels: **Stable** reads the manifest at
+  `releases/latest/download/latest.json`; **Pre-release** finds the newest
+  release tag with the same release-list walk the check uses and reads
+  `releases/download/<tag>/latest.json`. The plugin still compares the
+  manifest's version with the running one. While it runs, the status line
+  shows `Downloading update… N%` and then `Installing…`. On Windows the
+  NSIS installer runs in update mode and relaunches the app itself. On macOS
+  the app bundle is replaced in place, and the status reads
+  `Update installed — quit and reopen to finish.` with a **Restart** button.
+  Failures show `Couldn't install the update`, are written to the
+  diagnostics log, and leave **Download** available to open the release page.
+- **"Automatically install updates" setting** (default on, stored as
+  `auto_install_updates` in `settings.json`), directly under **Check for
+  updates automatically**. Turning it off restores the previous behavior:
+  check, status, and a **Download** button that opens the release page.
+  Linux never offers **Install update** (Download stays the action); the
+  Linux design is in `docs/updater-linux.md` and is not implemented.
+- **Signed updater artifacts and a `latest.json` release asset.** Release
+  builds sign each updater artifact with the project's minisign key
+  (`TAURI_SIGNING_PRIVATE_KEY` secret; the public key is in
+  `tauri.conf.json`), and the app refuses any download whose signature does
+  not verify. Every release now carries `<installer>.sig` files, a macOS
+  `Google-Messages-<ver>-macos-aarch64-app.tar.gz` (the bundle the updater
+  installs; the `.dmg` stays the first-install download), and `latest.json`
+  built by `scripts/make-latest-json.mjs` once all packaging legs finish.
+  The manifest lists macOS aarch64 and Windows x64/arm64 only.
+
+### Changed
+- **The earlier note that true auto-update "requires a signed identity
+  chain" is superseded.** The updater's minisign signature check is
+  independent of OS code signing, so this release ships in-place updates on
+  the same ad-hoc-signed (macOS) and unsigned (Windows) builds.
+
+### Known caveats
+- **2.0.1 and older have no updater**, so moving from them to the first
+  build with it (2.1.0-dev.1) is one manual download. Updates after that
+  install in place.
+- **macOS may ask again for notification or microphone permission after an
+  update.** Each build is ad-hoc signed with a different signature, and
+  macOS can treat the updated app as a new one for privacy permissions.
+  This is a known cost of auto-updating unsigned builds; there is no
+  workaround in the app.
+
 ## [2.0.1] - 2026-12-14
 
 ### Fixed
@@ -117,7 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memory only, and stays quiet on network errors (logging a diagnostic line
   only). No downloading or in-place installation is performed yet — true
   auto-update requires a signed identity chain (ad-hoc signed builds cannot
-  use the Tauri updater).
+  use the Tauri updater). *(Superseded: see [Unreleased] → Changed. The
+  updater's minisign check does not depend on OS code signing.)*
 - **"Save diagnostics…" in Settings for issue reports:** Settings now includes
   a **Diagnostics** section with a **Save diagnostics…** button that writes
   `diagnostics.json` into the app data directory (next to `takeover-dump.json`)

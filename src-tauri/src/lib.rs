@@ -1139,7 +1139,8 @@ fn apply_runtime_flags(app: &tauri::AppHandle, settings: &Settings) {
 }
 
 // =============================================================================
-// Update check (check-only; opens GitHub Releases page via opener plugin)
+// Update check (GitHub Releases API; the release page opens via the opener
+// plugin, and in-place install is in the next section)
 // =============================================================================
 
 fn update_check_url_for_channel(channel: UpdateChannel) -> &'static str {

@@ -42,10 +42,14 @@ native-feeling, and complete as a desktop citizen.
   lets you choose the **Stable** (default) or **Pre-release** update channel
   (semver-aware comparison, showing a **Pre-release** tag when the available
   release is a pre-release), checks `api.github.com` once on launch and on
-  demand via **Check for updates**, and opens the release page via **Download**
-  (no in-place install while builds are ad-hoc signed; sends no identifiers
-  beyond standard HTTP client headers and can be turned off with **Check for
-  updates automatically**)
+  demand via **Check for updates**, and on Windows and macOS installs the
+  update in place with **Install update** (the download's minisign signature
+  is verified first; Windows relaunches by itself, macOS shows **Restart**).
+  With **Automatically install updates** off, and always on Linux,
+  **Download** opens the release page instead. The check sends no
+  identifiers beyond standard HTTP client headers and can be turned off with
+  **Check for updates automatically**; the first update from 2.0.1 or older
+  is a manual download, since those builds have no updater
 - **Windows installer upgrades:** running a newer NSIS installer over an
   existing install now replaces the app files in the same install directory
   without the prior uninstall-choice page. User settings and WebView profile

@@ -106,12 +106,15 @@
   release, numeric identifiers compared numerically). Settings renders a
   **Pre-release** badge alongside `Update available: vX.Y.Z` when the found
   release is a pre-release, and clears stale status when switching channels.
-- [ ] **Future — In-place auto-updater still awaits signing:** check-only
-  update notifications + **Download** link to the GitHub release page remain
-  the active mechanism while builds are ad-hoc signed (`signingIdentity: "-"`
-  on macOS; unsigned NSIS on Windows). An in-place updater
-  (`tauri-plugin-updater`) still awaits signing (Developer ID / notarization on
-  macOS, Authenticode on Windows, and signed update keys/manifests).
+- [x] **In-place auto-updater (v2.1, `tauri-plugin-updater`):** no longer
+  waits on OS signing. The updater verifies a minisign signature
+  (`plugins.updater.pubkey` in `tauri.conf.json`; private key in the
+  `TAURI_SIGNING_PRIVATE_KEY` secret), independent of Developer ID or
+  Authenticode. `install_update` follows the selected channel (Stable:
+  `releases/latest/download/latest.json`; Pre-release: the newest tag's
+  `releases/download/<tag>/latest.json`), gated by **Automatically install
+  updates** (`auto_install_updates`, default on). Windows and macOS only;
+  Linux is spec-only in [`docs/updater-linux.md`](docs/updater-linux.md).
 - [ ] **Device checks:**
   - Open **Settings** → **Updates** → header line shows
     `Version 2.0.0 · build <sha> (<date>)`; **Save diagnostics…** writes
@@ -267,12 +270,15 @@
   vX.Y.Z"), **Download** button (opens `html_url` via `open_external` /
   `tauri-plugin-opener`), and the **Check for updates automatically** toggle.
   Not surfaced in the tray popover footer in this batch.
-- [ ] **Future — True in-place auto-updater (blocked on signing):** the app is
-  currently ad-hoc signed (`signingIdentity: "-"` on macOS; unsigned NSIS on
-  Windows). Adopting Tauri's in-place auto-updater (`tauri-plugin-updater`)
-  requires a signed identity chain (Developer ID / notarization on macOS,
-  Authenticode on Windows, and signed update manifests/keys) and stays out of
-  scope until the signing decision is made.
+- [x] **True in-place auto-updater:** done in v2.1 with
+  `tauri-plugin-updater` on the existing ad-hoc-signed (macOS) and unsigned
+  NSIS (Windows) builds; the minisign signature on each updater artifact is
+  what the app trusts. CI signs the artifacts and publishes `latest.json`
+  (`scripts/make-latest-json.mjs`, release.yml `updater-manifest` job).
+  Linux design (not built): [`docs/updater-linux.md`](docs/updater-linux.md).
+  Device checks still to run: Windows x64 and arm64 install + relaunch,
+  macOS install + **Restart**, failure path showing **Download**, and the
+  first manual hop from 2.0.1 (which has no updater).
 - [ ] **Device checks:**
   - Open **Settings** → **Updates** → current version is displayed (e.g.
     `v2.0.0` once bumped) and **Check for updates automatically** is enabled.
