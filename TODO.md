@@ -287,6 +287,47 @@
   - Canned test with a fabricated newer tag shows `"Update available: vX.Y.Z"`
     and the **Download** button, which opens the release page.
 
+## v2.1 — Auto-update install (both channels, minisign-verified)
+
+- [x] **Implementation:** `tauri-plugin-updater` + `tauri-plugin-process`;
+  `install_update` command (settings window only, refuses when the setting is
+  off, the platform is Linux, or an install is already running); per-channel
+  endpoint resolution (stable → `releases/latest/download/latest.json`,
+  pre-release → tag-resolved `releases/download/<tag>/latest.json`);
+  `auto_install_updates` setting (default on); progress events
+  (`gm-update-progress`) rendered in Settings; macOS restart via a
+  settings-window-scoped `process:allow-restart` capability. CI signs updater
+  artifacts (`TAURI_SIGNING_PRIVATE_KEY` secret) and publishes `latest.json`
+  (`scripts/make-latest-json.mjs`, release.yml `updater-manifest` job).
+  Gate: 71/71 Rust, JS suite green, fmt clean (runner `v32d`, `94dfc52`).
+  Dependency note: this batch moved the tree to tauri 2.12, which required
+  bumping our direct `webview2-com` (0.38 → 0.39) and `windows`
+  (0.61 → 0.62) to keep the COM/WinRT types unified.
+- [ ] **Device checks (Windows x64 and arm64):**
+  - With a newer release published and auto-install on: **Install update**
+    shown, **Download** hidden.
+  - Install runs in place over the existing copy (no "Uninstall before
+    installing" page, same install dir, user data preserved) and the app
+    relaunches at the new version.
+  - A manifest with an older version reports "You're up to date" (downgrade
+    blocked).
+- [ ] **Device checks (macOS):**
+  - Install → progress → "Update installed — quit and reopen to finish." →
+    **Restart** relaunches at the new version.
+  - Note whether macOS re-prompts notification permission after the update
+    (ad-hoc signature changed between builds) — if it does, record it as a
+    known caveat, not a bug.
+- [ ] **Device checks (both):**
+  - Auto-install toggle off → **Install** hidden, **Download** opens the
+    release page (v2.0 behavior preserved).
+  - Forced install failure (bad signature in the manifest) → "Couldn't
+    install the update" and **Download** still available.
+  - Pre-release channel selected → installs the newest prerelease, not
+    stable.
+  - A 2.0.1 copy shows no updater at all — the first hop to the updater era
+    is one manual download, by design.
+
+
 ## v2.0 — Diagnostics export ("Save diagnostics…" for public issue reports)
 
 - [x] **UI & save flow:** Settings (`frontend/settings.html`) has a
