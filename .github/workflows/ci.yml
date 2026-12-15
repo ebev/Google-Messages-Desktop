@@ -108,12 +108,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
       - name: Build (Windows cross)
         run: cargo xwin build --target x86_64-pc-windows-msvc
       - name: Clippy (Windows cross, advisory)
+        continue-on-error: true
         run: cargo xwin clippy --target x86_64-pc-windows-msvc
 
   # Branch-based dev prereleases run ONLY after the full JS + macOS + Linux +
