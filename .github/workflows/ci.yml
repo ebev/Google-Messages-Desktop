@@ -183,5 +183,6 @@ jobs:
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
+    secrets: inherit
     with:
       tag: ${{ needs.dev-release.outputs.tag }}

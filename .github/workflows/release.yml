@@ -29,6 +29,10 @@ on:
         description: 'Release tag to build and attach packages for (e.g. v2.0.1 or v2.0.1-dev.1)'
         required: true
         type: string
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        description: 'Minisign private key used to sign the updater artifacts (empty = signing fails)'
+        required: true
   workflow_dispatch:
     inputs:
       tag:
