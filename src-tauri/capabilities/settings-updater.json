@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-updater",
+  "description": "Lets the local Settings page restart the app after an update installs (macOS). Kept out of default.json so the remote Messages origin never gets it.",
+  "windows": ["settings"],
+  "local": true,
+  "permissions": [
+    "process:allow-restart"
+  ]
+}

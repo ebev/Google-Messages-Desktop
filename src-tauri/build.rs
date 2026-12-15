@@ -165,6 +165,7 @@ fn main() {
             "export_diagnostics",
             "get_update_status",
             "check_for_updates",
+            "install_update",
             "set_recent_conversations",
             "set_connection_state",
             "get_popover_state",

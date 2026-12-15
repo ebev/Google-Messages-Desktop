@@ -116,8 +116,9 @@ const DIAGNOSTICS_FILENAME: &str = "diagnostics.json";
 const BUILD_SHA: &str = env!("GIT_SHA");
 const BUILD_DATE: &str = env!("BUILD_DATE");
 
-// Update check against the GitHub Releases API (check-only; no auto-download
-// or in-place install while builds are ad-hoc signed).
+// Update check against the GitHub Releases API. Installing goes through the
+// updater plugin (see install_update), which verifies the artifact's minisign
+// signature independently of OS code signing.
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/ebev/Google-Messages-Desktop/releases/latest";
 const RELEASES_LIST_URL: &str =
@@ -127,6 +128,17 @@ const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELEASE_RESPONSE_BYTES: u64 = 256 * 1024;
 const UPDATE_CHECK_USER_AGENT: &str =
     concat!("Google-Messages-Desktop/", env!("CARGO_PKG_VERSION"));
+// Updater manifests (latest.json, built by CI and attached to every release).
+// Stable uses GitHub's static "latest release" asset redirect; prereleases
+// have no such alias, so their manifest URL embeds the tag found by the
+// channel's release-list walk.
+const UPDATER_STABLE_ENDPOINT: &str =
+    "https://github.com/ebev/Google-Messages-Desktop/releases/latest/download/latest.json";
+const UPDATER_RELEASE_DOWNLOAD_BASE: &str =
+    "https://github.com/ebev/Google-Messages-Desktop/releases/download/";
+const UPDATER_MANIFEST_NAME: &str = "latest.json";
+// Download progress events sent to the Settings window during an install.
+const UPDATE_PROGRESS_EVENT: &str = "gm-update-progress";
 
 // What a Windows toast reports back when it is clicked: `launch` for the body,
 // and each button's `arguments`. The reply text arrives under the input's id.
@@ -206,6 +218,9 @@ static UPDATE_CHANNEL_PRERELEASE: AtomicBool = AtomicBool::new(false);
 static STARTUP_UPDATE_CHECK_DONE: AtomicBool = AtomicBool::new(false);
 // In-memory cache of the most recent successful update check result.
 static LAST_UPDATE_CHECK: Mutex<Option<UpdateStatus>> = Mutex::new(None);
+// True while install_update is downloading or installing, so a second click
+// (or a second Settings window) cannot start a parallel install.
+static UPDATE_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
 // Unix-epoch seconds until which message notifications are paused (mirrored
 // from Settings::paused_until); None = not paused.
 static NOTIFICATIONS_PAUSED_UNTIL: Mutex<Option<i64>> = Mutex::new(None);
@@ -390,6 +405,9 @@ struct Settings {
     paused_until: Option<i64>,
     /// When true, checks GitHub Releases once on startup for a newer version.
     check_updates: bool,
+    /// When true, Settings offers to download and install an available update
+    /// in place (Windows and macOS); when false it only links to the release.
+    auto_install_updates: bool,
     /// Release channel checked for updates: "stable" (default) or "prerelease".
     update_channel: UpdateChannel,
 }
@@ -411,6 +429,7 @@ impl Default for Settings {
             launch_at_login: false,
             paused_until: None,
             check_updates: true,
+            auto_install_updates: true,
             update_channel: UpdateChannel::Stable,
         }
     }
@@ -430,7 +449,9 @@ struct UpdateStatus {
     current_version: String,
     build_sha: String,
     build_date: String,
-    /// One of: "unchecked", "up_to_date", "update_available", or "error".
+    /// One of: "unchecked", "up_to_date", "update_available", "error", or,
+    /// after install_update, "installed_restart_pending". ("installing" is
+    /// only ever reported through the progress event, never returned.)
     status: String,
     latest_version: Option<String>,
     release_url: Option<String>,
@@ -1449,6 +1470,211 @@ fn start_startup_update_check() {
 }
 
 // =============================================================================
+// Update install (tauri-plugin-updater; started from Settings)
+// =============================================================================
+
+// In-place install is offered on Windows and macOS only. Linux is designed
+// (docs/updater-linux.md) but not built: the release manifest has no Linux
+// entry, and Settings keeps the release-page link there.
+fn update_install_supported() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
+// Why install_update will not run, if it will not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallBlocker {
+    WrongWindow,
+    Unsupported,
+    Disabled,
+}
+
+impl InstallBlocker {
+    fn message(self) -> &'static str {
+        match self {
+            Self::WrongWindow => "update installs are only available from Settings",
+            Self::Unsupported => "in-place update install is not available on this platform",
+            Self::Disabled => "automatic update install is turned off in Settings",
+        }
+    }
+}
+
+fn install_update_blocker(
+    window_label: &str,
+    supported: bool,
+    auto_install: bool,
+) -> Option<InstallBlocker> {
+    if window_label != SETTINGS_WINDOW {
+        Some(InstallBlocker::WrongWindow)
+    } else if !supported {
+        Some(InstallBlocker::Unsupported)
+    } else if !auto_install {
+        Some(InstallBlocker::Disabled)
+    } else {
+        None
+    }
+}
+
+// True when `tag` is safe to splice into a release download URL: a version
+// tag such as "v2.1.0-dev.3" made of ASCII letters, digits, '.' and '-'.
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && parse_semver(tag).is_some()
+}
+
+// The latest.json the updater fetches for `channel`. Stable is a fixed URL;
+// Prerelease is the manifest attached to `prerelease_tag` (the newest release
+// the channel's list walk found), or None without a usable tag. The plugin
+// still compares the manifest's version with the running one.
+fn updater_endpoint_for_channel(
+    channel: UpdateChannel,
+    prerelease_tag: Option<&str>,
+) -> Option<String> {
+    match channel {
+        UpdateChannel::Stable => Some(UPDATER_STABLE_ENDPOINT.to_string()),
+        UpdateChannel::Prerelease => {
+            let tag = prerelease_tag?.trim();
+            is_safe_release_tag(tag)
+                .then(|| format!("{UPDATER_RELEASE_DOWNLOAD_BASE}{tag}/{UPDATER_MANIFEST_NAME}"))
+        }
+    }
+}
+
+// Blocking: for Prerelease, walks the release list (same request and selection
+// as check_for_updates) to learn the tag whose manifest to use.
+fn resolve_updater_endpoint(channel: UpdateChannel) -> Result<String, String> {
+    let tag = match channel {
+        UpdateChannel::Stable => None,
+        UpdateChannel::Prerelease => {
+            let info = fetch_release_from(update_check_url_for_channel(channel), channel)?
+                .ok_or_else(|| "no release found for the pre-release channel".to_string())?;
+            Some(info.tag_name)
+        }
+    };
+    updater_endpoint_for_channel(channel, tag.as_deref())
+        .ok_or_else(|| "release tag cannot be used in a manifest URL".to_string())
+}
+
+// Payload of UPDATE_PROGRESS_EVENT. `stage` is "downloading" while bytes
+// arrive and "installing" once the download is verified and handed over.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct UpdateProgress {
+    stage: &'static str,
+    received: u64,
+    total: Option<u64>,
+}
+
+// Coarse progress step used to throttle events: whole percent when the size
+// is known, otherwise one step per 512 KiB.
+fn update_progress_step(received: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(total) if total > 0 => received.min(total).saturating_mul(100) / total,
+        _ => received / (512 * 1024),
+    }
+}
+
+// Clears UPDATE_INSTALL_RUNNING however install_update returns.
+struct InstallRunningGuard;
+
+impl Drop for InstallRunningGuard {
+    fn drop(&mut self) {
+        UPDATE_INSTALL_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+// Checks the channel's manifest, then downloads, verifies and installs the
+// update, reporting progress to the Settings window. On Windows the plugin
+// starts the NSIS installer (/UPDATE, /ARGS) and exits the app, so this only
+// returns on macOS (and on failure).
+async fn run_update_install(
+    app: &tauri::AppHandle,
+    channel: UpdateChannel,
+    current_version: &str,
+) -> Result<UpdateStatus, String> {
+    use std::sync::Arc;
+    use tauri::Emitter;
+    use tauri_plugin_updater::UpdaterExt;
+
+    let endpoint = tauri::async_runtime::spawn_blocking(move || resolve_updater_endpoint(channel))
+        .await
+        .map_err(|e| format!("manifest lookup failed: {e}"))??;
+    let url: tauri::Url = endpoint
+        .parse()
+        .map_err(|e| format!("bad manifest URL: {e}"))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| format!("updater setup failed: {e}"))?
+        .build()
+        .map_err(|e| format!("updater setup failed: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("manifest check failed: {e}"))?
+    else {
+        return Ok(make_update_status(
+            current_version,
+            "up_to_date",
+            None,
+            None,
+            false,
+        ));
+    };
+
+    let version = update.version.clone();
+    let is_prerelease = parse_semver(&version).is_some_and(|v| v.is_prerelease());
+    let received = Arc::new(AtomicU64::new(0));
+    let chunk_received = Arc::clone(&received);
+    let chunk_app = app.clone();
+    let finish_app = app.clone();
+    let mut last_step: Option<u64> = None;
+    update
+        .download_and_install(
+            move |chunk_length, total| {
+                let now = chunk_received.fetch_add(chunk_length as u64, Ordering::Relaxed)
+                    + chunk_length as u64;
+                let step = update_progress_step(now, total);
+                if last_step != Some(step) {
+                    last_step = Some(step);
+                    let _ = chunk_app.emit_to(
+                        SETTINGS_WINDOW,
+                        UPDATE_PROGRESS_EVENT,
+                        UpdateProgress {
+                            stage: "downloading",
+                            received: now,
+                            total,
+                        },
+                    );
+                }
+            },
+            move || {
+                let _ = finish_app.emit_to(
+                    SETTINGS_WINDOW,
+                    UPDATE_PROGRESS_EVENT,
+                    UpdateProgress {
+                        stage: "installing",
+                        received: received.load(Ordering::Relaxed),
+                        total: None,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("download or install failed: {e}"))?;
+
+    record_diagnostic_line(&format!("update installed: v{version}"));
+    Ok(make_update_status(
+        current_version,
+        "installed_restart_pending",
+        Some(version),
+        None,
+        is_prerelease,
+    ))
+}
+
+// =============================================================================
 // Theme & window construction
 // =============================================================================
 
@@ -1540,6 +1766,12 @@ fn show_settings_window(app: &tauri::AppHandle) {
         .inner_size(500.0, 580.0)
         .min_inner_size(400.0, 460.0)
         .center()
+        // The Updates section offers in-place install only where the
+        // updater is wired up (Windows, macOS); see update_install_supported.
+        .initialization_script(format!(
+            "window.__GM_SETTINGS_OS = {};",
+            serde_json::to_string(std::env::consts::OS).unwrap_or_default()
+        ))
         .build();
         if let Err(e) = built {
             eprintln!("[show_settings_window] failed to build settings window: {e}");
@@ -3722,6 +3954,57 @@ async fn check_for_updates(
     ))
 }
 
+// Downloads and installs the update for the selected channel (restricted to
+// the Settings window, Windows/macOS, and the "Automatically install updates"
+// setting). Progress arrives as UPDATE_PROGRESS_EVENT. Failures are recorded
+// in the diagnostics log and returned as status "error", never as a hard
+// error, so Settings can keep offering the release page.
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<UpdateStatus, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let settings = load_settings(&app);
+    match install_update_blocker(
+        window.label(),
+        update_install_supported(),
+        settings.auto_install_updates,
+    ) {
+        Some(InstallBlocker::WrongWindow) => {
+            return Err(InstallBlocker::WrongWindow.message().to_string());
+        }
+        Some(blocker) => {
+            record_diagnostic_line(&format!("update install skipped: {}", blocker.message()));
+            return Ok(make_update_status(current, "error", None, None, false));
+        }
+        None => {}
+    }
+    ipc_log!("install_update invoked");
+    if UPDATE_INSTALL_RUNNING.swap(true, Ordering::AcqRel) {
+        record_diagnostic_line("update install skipped: an install is already running");
+        return Ok(make_update_status(current, "error", None, None, false));
+    }
+    let _running = InstallRunningGuard;
+    let channel = settings.update_channel;
+    set_update_channel_flag(channel);
+    match run_update_install(&app, channel, current).await {
+        Ok(status) => {
+            if status.status == "installed_restart_pending" {
+                if let Ok(mut guard) = LAST_UPDATE_CHECK.lock() {
+                    *guard = Some(status.clone());
+                }
+            }
+            Ok(status)
+        }
+        Err(err) => {
+            ipc_log!("update install failed: {err}");
+            record_diagnostic_line(&format!("update install failed: {err}"));
+            Ok(make_update_status(current, "error", None, None, false))
+        }
+    }
+}
+
 #[tauri::command]
 fn prompt_takeover_session(app: tauri::AppHandle) {
     ipc_log!("prompt_takeover_session invoked");
@@ -3985,6 +4268,10 @@ pub fn run() {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
+        // Endpoints are set per channel in install_update; the pubkey comes
+        // from plugins.updater in tauri.conf.json.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -4066,6 +4353,7 @@ pub fn run() {
             export_diagnostics,
             get_update_status,
             check_for_updates,
+            install_update,
             set_recent_conversations,
             set_connection_state,
             get_popover_state,
@@ -6122,6 +6410,7 @@ mod tests {
             launch_at_login: true,
             paused_until: Some(2_000_000_000),
             check_updates: true,
+            auto_install_updates: true,
             update_channel: UpdateChannel::Stable,
         };
         let synthetic_conversations = [RecentConversation {
@@ -6523,6 +6812,134 @@ mod tests {
         let json = serde_json::to_string(&disabled).expect("serializes");
         let loaded: Settings = serde_json::from_str(&json).expect("deserializes");
         assert!(!loaded.check_updates);
+    }
+
+    #[test]
+    fn settings_auto_install_updates_defaults_to_true_and_round_trips() {
+        let older: Settings = serde_json::from_str("{}").expect("empty settings loads");
+        assert!(
+            older.auto_install_updates,
+            "auto_install_updates defaults to true"
+        );
+        let pre_feature: Settings =
+            serde_json::from_str(r#"{"check_updates":false,"update_channel":"prerelease"}"#)
+                .expect("settings written before the field existed load");
+        assert!(pre_feature.auto_install_updates);
+        assert!(!pre_feature.check_updates);
+
+        let disabled = Settings {
+            auto_install_updates: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&disabled).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["auto_install_updates"], false);
+        let loaded: Settings = serde_json::from_str(&json).expect("deserializes");
+        assert!(!loaded.auto_install_updates);
+        assert!(loaded.check_updates, "other update settings are untouched");
+    }
+
+    #[test]
+    fn stable_updater_endpoint_is_the_latest_release_manifest() {
+        assert_eq!(
+            updater_endpoint_for_channel(UpdateChannel::Stable, None).as_deref(),
+            Some("https://github.com/ebev/Google-Messages-Desktop/releases/latest/download/latest.json")
+        );
+        // A tag is irrelevant for Stable; GitHub's latest alias picks it.
+        assert_eq!(
+            updater_endpoint_for_channel(UpdateChannel::Stable, Some("v9.9.9-dev.1")).as_deref(),
+            Some(UPDATER_STABLE_ENDPOINT)
+        );
+    }
+
+    #[test]
+    fn prerelease_updater_endpoint_embeds_the_chosen_tag() {
+        assert_eq!(
+            updater_endpoint_for_channel(UpdateChannel::Prerelease, Some("v2.1.0-dev.3"))
+                .as_deref(),
+            Some("https://github.com/ebev/Google-Messages-Desktop/releases/download/v2.1.0-dev.3/latest.json")
+        );
+        // The list walk can pick a stable release as the newest; its manifest works too.
+        assert_eq!(
+            updater_endpoint_for_channel(UpdateChannel::Prerelease, Some(" v2.1.0 ")).as_deref(),
+            Some("https://github.com/ebev/Google-Messages-Desktop/releases/download/v2.1.0/latest.json")
+        );
+    }
+
+    #[test]
+    fn prerelease_updater_endpoint_needs_a_safe_version_tag() {
+        for tag in [
+            None,
+            Some(""),
+            Some("snapshots"),
+            Some("v2.1.0/../../evil"),
+            Some("v2.1.0?x=1"),
+            Some("v2.1.0 dev"),
+            Some("v2.1.0+build.1"),
+        ] {
+            assert_eq!(
+                updater_endpoint_for_channel(UpdateChannel::Prerelease, tag),
+                None,
+                "{tag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_update_runs_only_from_settings_with_the_setting_on_a_supported_os() {
+        assert_eq!(install_update_blocker(SETTINGS_WINDOW, true, true), None);
+        for label in [MAIN_WINDOW, POPOVER_WINDOW, "", "Settings"] {
+            assert_eq!(
+                install_update_blocker(label, true, true),
+                Some(InstallBlocker::WrongWindow),
+                "{label:?}"
+            );
+        }
+        // The window check comes first, so other windows always get a hard error.
+        assert_eq!(
+            install_update_blocker(MAIN_WINDOW, false, false),
+            Some(InstallBlocker::WrongWindow)
+        );
+        assert_eq!(
+            install_update_blocker(SETTINGS_WINDOW, false, true),
+            Some(InstallBlocker::Unsupported)
+        );
+        assert_eq!(
+            install_update_blocker(SETTINGS_WINDOW, true, false),
+            Some(InstallBlocker::Disabled)
+        );
+    }
+
+    #[test]
+    fn update_install_is_supported_on_windows_and_macos_only() {
+        assert_eq!(
+            update_install_supported(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        #[cfg(target_os = "linux")]
+        assert!(!update_install_supported());
+    }
+
+    #[test]
+    fn update_progress_steps_by_percent_or_by_half_mebibyte() {
+        assert_eq!(update_progress_step(0, Some(1000)), 0);
+        assert_eq!(update_progress_step(505, Some(1000)), 50);
+        assert_eq!(update_progress_step(1000, Some(1000)), 100);
+        assert_eq!(update_progress_step(5000, Some(1000)), 100, "clamped");
+        assert_eq!(update_progress_step(1_048_576, None), 2);
+        assert_eq!(update_progress_step(10, Some(0)), 0);
+    }
+
+    #[test]
+    fn updater_config_carries_the_pubkey_and_no_static_endpoints() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid JSON");
+        assert_eq!(conf["bundle"]["createUpdaterArtifacts"], true);
+        let updater = &conf["plugins"]["updater"];
+        assert!(updater["pubkey"]
+            .as_str()
+            .is_some_and(|k| !k.trim().is_empty()));
+        assert_eq!(updater["endpoints"], serde_json::json!([]));
     }
 
     #[test]
