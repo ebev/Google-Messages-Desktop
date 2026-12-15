@@ -106,18 +106,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.tarch }}
+      # createUpdaterArtifacts (tauri.conf.json) makes every build sign its
+      # updater artifacts with the minisign key below; the key is handed to
+      # the build steps only (not to npm ci). The key has no password.
       - name: Build (Linux deb/rpm)
         if: matrix.os == 'ubuntu-latest'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: npm run tauri build -- -b deb,rpm
       # Native Windows runners; the arm64 leg cross-compiles the ARM64 target
       # on the x64 host, and the NSIS stub installs it under WoA emulation.
       - name: Build (Windows nsis)
         if: matrix.os == 'windows-latest'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: npm run tauri build -- -b nsis --target ${{ matrix.tarch }}
       # Ad-hoc signed (signingIdentity "-" in tauri.conf.json), not notarized.
+      # The `app` target is what the updater's .app.tar.gz (+ .sig) is made
+      # from; the dmg stays the download for new installs.
       - name: Build (macOS dmg)
         if: matrix.os == 'macos-latest'
-        run: npm run tauri build -- -b dmg
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri build -- -b dmg,app
 
       # Every leg uploads to the same release. For semantic-release runs, the
       # release already exists (GET returns 200) and each leg attaches assets.
@@ -264,6 +278,166 @@ jobs:
             cat "$resp"; exit 1
           fi
           python3 -c "import json,sys; a=json.load(open(sys.argv[1], encoding='utf-8')); e=sorted(f.rsplit('/',1)[-1].replace(' ', '.') for f in sys.argv[3:]); h=sorted(x['name'] for x in a); m=[n for n in e if n not in h]; print(('FAILED' if m else 'PASSED'), sys.argv[2], 'expected', e, 'missing', m); sys.exit(1 if m else 0)" "$resp" "$OS" "${expected[@]}"
+
+      # Updater artifacts for tauri-plugin-updater: each installer's minisign
+      # signature as "<asset>.sig", plus macOS's .app.tar.gz (what the plugin
+      # installs from; the dmg is for first installs). The latest.json that
+      # points at them is built once every leg is in (updater-manifest job).
+      - name: Upload updater artifacts and manifest
+        shell: bash
+        env:
+          OS: ${{ matrix.os }}
+          TARCH: ${{ matrix.tarch }}
+          TAG: ${{ steps.tagcheck.outputs.tag }}
+          VER: ${{ steps.tagcheck.outputs.version }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: https://api.github.com/repos/${{ github.repository }}
+          UPLOAD: https://uploads.github.com/repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$TAG"
+          ver="$VER"
+          bundle=src-tauri/target/release/bundle
+          archbundle="src-tauri/target/$TARCH/release"
+          if [ -z "$TARCH" ]; then archbundle="src-tauri/target/release"; fi
+
+          uploads=()
+          pick() {
+            # pick <required|optional> <dir> <find -name pattern> <asset name>
+            local found count
+            found=$(find "$2" -maxdepth 1 -type f -name "$3" 2>/dev/null || true)
+            count=$(printf '%s' "$found" | grep -c . || true)
+            if [ "$count" != "1" ]; then
+              if [ "$1" = required ]; then
+                echo "Expected exactly one updater artifact $2/$3 for $OS, found $count"
+                exit 1
+              fi
+              echo "No optional updater artifact $2/$3 ($count found), skipping"
+              return 0
+            fi
+            uploads+=("$found|$4")
+          }
+          case "$OS" in
+            ubuntu-latest)
+              # Linux in-place install is spec-only (docs/updater-linux.md):
+              # signatures are attached if the bundler made them, but
+              # latest.json carries no Linux entry.
+              pick optional "$bundle/deb" '*.deb.sig' "Google-Messages-$ver-linux-amd64.deb.sig"
+              pick optional "$bundle/rpm" '*.rpm.sig' "Google-Messages-$ver-linux-x86_64.rpm.sig"
+              ;;
+            windows-latest)
+              case "$TARCH" in
+                aarch64-*) arch=arm64 ;;
+                *) arch=x64 ;;
+              esac
+              pick required "$archbundle/bundle/nsis" '*-setup.exe.sig' "Google-Messages-$ver-windows-$arch-setup.exe.sig"
+              ;;
+            macos-latest)
+              pick required "$bundle/macos" '*.app.tar.gz' "Google-Messages-$ver-macos-aarch64-app.tar.gz"
+              pick required "$bundle/macos" '*.app.tar.gz.sig' "Google-Messages-$ver-macos-aarch64-app.tar.gz.sig"
+              ;;
+          esac
+          if [ "${#uploads[@]}" -eq 0 ]; then
+            echo "No updater artifacts to upload for $OS"
+            exit 0
+          fi
+
+          auth="Authorization: Bearer $TOKEN"
+          resp=$(mktemp)
+          # The previous step created or found the release.
+          code=$(curl -sS -o "$resp" -w '%{http_code}' -H "$auth" "$API/releases/tags/$tag")
+          if [ "$code" != "200" ]; then
+            echo "Release lookup failed for $tag (HTTP $code):"
+            cat "$resp"
+            exit 1
+          fi
+          id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['id'])" "$resp")
+
+          for entry in "${uploads[@]}"; do
+            f="${entry%|*}"
+            name="${entry##*|}"
+            del_ids=$(curl -sS -H "$auth" "$API/releases/$id/assets?per_page=100" | python3 -c "import json,sys; asset_name=sys.argv[1]; print('\n'.join(str(a['id']) for a in json.loads(sys.stdin.buffer.read().decode('utf-8')) if a.get('name')==asset_name))" "$name")
+            for aid in $del_ids; do
+              code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/assets/$aid")
+              echo "Deleted stale asset id $aid (HTTP $code)"
+            done
+            code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST -H "$auth" \
+              -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$f" \
+              "$UPLOAD/releases/$id/assets?name=$name")
+            if [ "$code" != "201" ]; then
+              echo "Upload of $name failed (HTTP $code):"
+              cat "$resp"
+              exit 1
+            fi
+            echo "Uploaded updater asset: $name"
+          done
+
+  # latest.json for tauri-plugin-updater, built from this release's assets
+  # and signatures once every packaging leg has uploaded (any failed leg
+  # skips it, so a manifest never points at a missing installer). Stable
+  # builds read it via releases/latest/download/latest.json; prerelease
+  # builds via releases/download/<tag>/latest.json.
+  updater-manifest:
+    name: Updater manifest (latest.json)
+    needs: [packages]
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build and upload latest.json
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: https://api.github.com/repos/${{ github.repository }}
+          UPLOAD: https://uploads.github.com/repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-${REF#refs/tags/}}"
+          node scripts/release-helpers.mjs verify-tag-version "$tag"
+          auth="Authorization: Bearer $TOKEN"
+          work=$(mktemp -d)
+          curl -sS -f -H "$auth" "$API/releases/tags/$tag" -o "$work/release.json"
+          id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['id'])" "$work/release.json")
+          curl -sS -f -H "$auth" "$API/releases/$id/assets?per_page=100" -o "$work/assets.json"
+
+          # Download every .sig asset; make-latest-json picks the ones it needs.
+          mkdir -p "$work/sigs"
+          python3 -c "import json,sys; [print(a['id'], a['name']) for a in json.load(open(sys.argv[1], encoding='utf-8')) if a.get('name','').endswith('.sig')]" "$work/assets.json" > "$work/sigs.txt"
+          while read -r aid name; do
+            curl -sS -f -L -H "$auth" -H 'Accept: application/octet-stream' \
+              "$API/releases/assets/$aid" -o "$work/sigs/$name"
+          done < "$work/sigs.txt"
+
+          node scripts/make-latest-json.mjs --tag "$tag" --repo "$REPO" \
+            --release "$work/release.json" --assets "$work/assets.json" \
+            --sig-dir "$work/sigs" --changelog CHANGELOG.md --out "$work/latest.json"
+          cat "$work/latest.json"
+
+          for aid in $(python3 -c "import json,sys; print('\n'.join(str(a['id']) for a in json.load(open(sys.argv[1], encoding='utf-8')) if a.get('name')=='latest.json'))" "$work/assets.json"); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$API/releases/assets/$aid")
+            echo "Deleted stale latest.json asset id $aid (HTTP $code)"
+          done
+          code=$(curl -sS -o "$work/resp" -w '%{http_code}' -X POST -H "$auth" \
+            -H 'Content-Type: application/json' \
+            --data-binary "@$work/latest.json" \
+            "$UPLOAD/releases/$id/assets?name=latest.json")
+          if [ "$code" != "201" ]; then
+            echo "Upload of latest.json failed (HTTP $code):"
+            cat "$work/resp"
+            exit 1
+          fi
+          echo "Uploaded latest.json for $tag"
 
   # A new vX.Y.Z-dev.N supersedes the earlier prereleases of the same version
   # line, so both their release pages and their git tags are removed once the

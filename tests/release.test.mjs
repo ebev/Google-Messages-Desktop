@@ -302,3 +302,160 @@ test('GitHub Actions workflows enforce branch-based dev.N releases, gate, tag, a
         'build-artifacts.yml must not mutate the historical snapshots release',
     );
 });
+
+
+// --- Updater manifest (latest.json) ---
+
+const MANIFEST_VER = '2.1.0-dev.1';
+const MANIFEST_TAG = `v${MANIFEST_VER}`;
+const DL = `https://github.com/ebev/Google-Messages-Desktop/releases/download/${MANIFEST_TAG}`;
+const CANNED_ASSETS = [
+    `Google-Messages-${MANIFEST_VER}-linux-amd64.deb`,
+    `Google-Messages-${MANIFEST_VER}-linux-amd64.deb.sig`,
+    `Google-Messages-${MANIFEST_VER}-linux-x86_64.rpm`,
+    `Google-Messages-${MANIFEST_VER}-macos-aarch64.dmg`,
+    `Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz`,
+    `Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz.sig`,
+    `Google-Messages-${MANIFEST_VER}-windows-x64-setup.exe`,
+    `Google-Messages-${MANIFEST_VER}-windows-x64-setup.exe.sig`,
+    `Google-Messages-${MANIFEST_VER}-windows-arm64-setup.exe`,
+    `Google-Messages-${MANIFEST_VER}-windows-arm64-setup.exe.sig`,
+].map((name) => ({ name }));
+const CANNED_SIGNATURES = {
+    [`Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz`]: 'SIG-MAC\n',
+    [`Google-Messages-${MANIFEST_VER}-windows-x64-setup.exe`]: 'SIG-X64',
+    [`Google-Messages-${MANIFEST_VER}-windows-arm64-setup.exe`]: 'SIG-ARM64',
+    [`Google-Messages-${MANIFEST_VER}-linux-amd64.deb`]: 'SIG-DEB',
+};
+
+test('buildLatestJson builds the updater manifest for macOS and both Windows arches, and no Linux entry', async () => {
+    const { buildLatestJson } = await import('../scripts/make-latest-json.mjs');
+    const manifest = buildLatestJson({
+        tag: MANIFEST_TAG,
+        version: MANIFEST_VER,
+        notes: 'Line one\nLine "two"',
+        pubDate: '2026-12-15T10:00:00Z',
+        assets: CANNED_ASSETS,
+        signatures: CANNED_SIGNATURES,
+    });
+    const mac = { signature: 'SIG-MAC', url: `${DL}/Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz` };
+    const x64 = { signature: 'SIG-X64', url: `${DL}/Google-Messages-${MANIFEST_VER}-windows-x64-setup.exe` };
+    const arm64 = { signature: 'SIG-ARM64', url: `${DL}/Google-Messages-${MANIFEST_VER}-windows-arm64-setup.exe` };
+    assert.deepEqual(manifest, {
+        version: MANIFEST_VER,
+        notes: 'Line one\nLine "two"',
+        pub_date: '2026-12-15T10:00:00Z',
+        platforms: {
+            'darwin-aarch64': mac,
+            'darwin-aarch64-app': mac,
+            'windows-x86_64': x64,
+            'windows-x86_64-nsis': x64,
+            'windows-aarch64': arm64,
+            'windows-aarch64-nsis': arm64,
+        },
+    });
+    assert.equal(
+        Object.keys(manifest.platforms).some((k) => k.startsWith('linux')),
+        false,
+        'Linux is spec-only (docs/updater-linux.md): no manifest entry',
+    );
+    // Serialized form escapes newlines and quotes in the notes.
+    assert.match(JSON.stringify(manifest), /"notes":"Line one\\nLine \\"two\\""/);
+});
+
+test('buildLatestJson fails closed when an installer or its signature is missing, or the tag and version disagree', async () => {
+    const { buildLatestJson } = await import('../scripts/make-latest-json.mjs');
+    const base = {
+        tag: MANIFEST_TAG,
+        version: MANIFEST_VER,
+        notes: '',
+        pubDate: '2026-12-15T10:00:00Z',
+        assets: CANNED_ASSETS,
+        signatures: CANNED_SIGNATURES,
+    };
+    assert.doesNotThrow(() => buildLatestJson(base));
+    assert.throws(
+        () => buildLatestJson({ ...base, assets: CANNED_ASSETS.filter((a) => !a.name.includes('arm64-setup.exe')) }),
+        /windows-arm64-setup\.exe/,
+    );
+    const noMacSig = { ...CANNED_SIGNATURES };
+    delete noMacSig[`Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz`];
+    assert.throws(() => buildLatestJson({ ...base, signatures: noMacSig }), /signature/);
+    assert.throws(() => buildLatestJson({ ...base, signatures: { ...CANNED_SIGNATURES, [`Google-Messages-${MANIFEST_VER}-windows-x64-setup.exe`]: '  ' } }), /signature/);
+    assert.throws(() => buildLatestJson({ ...base, tag: 'v2.1.0' }), /tag/);
+    assert.throws(() => buildLatestJson({ ...base, pubDate: '' }), /pub_date/);
+});
+
+test('changelogNotes takes the release section as plain text, falling back to Unreleased for prereleases', async () => {
+    const { changelogNotes } = await import('../scripts/make-latest-json.mjs');
+    const changelog = [
+        '# Changelog',
+        '',
+        '## [Unreleased]',
+        '',
+        '### Added',
+        '- **In-app install** of updates via `latest.json` ([docs](docs/x.md)).',
+        '',
+        '## [2.0.1] - 2026-12-14',
+        '',
+        '### Fixed',
+        '- Same-name replies.',
+        '',
+        '## [2.0.0] - 2026-12-02',
+        '- Older.',
+    ].join('\n');
+    assert.equal(changelogNotes(changelog, '2.0.1'), 'Fixed\n- Same-name replies.');
+    assert.equal(changelogNotes(changelog, '2.1.0-dev.1'), 'Added\n- In-app install of updates via latest.json (docs).');
+    assert.equal(changelogNotes(changelog, '9.9.9'), '', 'stable versions never borrow Unreleased notes');
+});
+
+test('make-latest-json CLI writes latest.json from a release asset listing and downloaded .sig files', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'gm-latest-json-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const sigDir = join(dir, 'sigs');
+    mkdirSync(sigDir);
+    for (const [name, sig] of Object.entries(CANNED_SIGNATURES)) writeFileSync(join(sigDir, `${name}.sig`), sig);
+    writeFileSync(join(dir, 'release.json'), JSON.stringify({ tag_name: MANIFEST_TAG, published_at: '2026-12-15T10:00:00Z' }));
+    writeFileSync(join(dir, 'assets.json'), JSON.stringify(CANNED_ASSETS));
+    writeFileSync(join(dir, 'CHANGELOG.md'), '## [Unreleased]\n\n- New thing.\n');
+    const out = join(dir, 'latest.json');
+
+    execFileSync(process.execPath, [
+        join(ROOT, 'scripts/make-latest-json.mjs'),
+        '--tag', MANIFEST_TAG,
+        '--release', join(dir, 'release.json'),
+        '--assets', join(dir, 'assets.json'),
+        '--sig-dir', sigDir,
+        '--changelog', join(dir, 'CHANGELOG.md'),
+        '--out', out,
+    ]);
+
+    const manifest = JSON.parse(readFileSync(out, 'utf8'));
+    assert.equal(manifest.version, MANIFEST_VER);
+    assert.equal(manifest.notes, '- New thing.');
+    assert.equal(manifest.pub_date, '2026-12-15T10:00:00Z');
+    assert.equal(manifest.platforms['windows-x86_64'].signature, 'SIG-X64');
+    assert.equal(manifest.platforms['darwin-aarch64'].url, `${DL}/Google-Messages-${MANIFEST_VER}-macos-aarch64-app.tar.gz`);
+});
+
+test('release workflow signs updater artifacts, uploads them, and publishes latest.json after every leg', () => {
+    const releaseYml = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+    assert.match(releaseYml, /TAURI_SIGNING_PRIVATE_KEY:\s*\$\{\{\s*secrets\.TAURI_SIGNING_PRIVATE_KEY\s*\}\}/);
+    assert.match(releaseYml, /TAURI_SIGNING_PRIVATE_KEY_PASSWORD:\s*""/);
+    assert.match(releaseYml, /npm run tauri build -- -b dmg,app/, 'macOS also builds the .app the updater tarball comes from');
+    assert.match(releaseYml, /name: Upload updater artifacts and manifest/);
+    assert.match(releaseYml, /-macos-aarch64-app\.tar\.gz/);
+    assert.match(releaseYml, /setup\.exe\.sig/);
+
+    const job = releaseYml.slice(releaseYml.indexOf('\n  updater-manifest:'));
+    assert.ok(job.length > 1, 'updater-manifest job exists');
+    assert.match(job, /needs:\s*\[packages\]/);
+    assert.match(job, /if:\s*github\.server_url == 'https:\/\/github\.com'/);
+    assert.match(job, /scripts\/make-latest-json\.mjs/);
+    assert.match(job, /name=latest\.json/, 'uploads the manifest as an asset named exactly latest.json');
+    assert.match(job, /secrets\.GITHUB_TOKEN/);
+
+    // The private key is only handed to the build steps, never to npm ci.
+    const npmCi = releaseYml.slice(releaseYml.indexOf('- name: Install npm dependencies'), releaseYml.indexOf('- name: Install Linux build dependencies'));
+    assert.equal(npmCi.includes('TAURI_SIGNING_PRIVATE_KEY'), false);
+});
