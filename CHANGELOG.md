@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-14
+
 ### Fixed
 - **Conversations that share a display name no longer block replies from the
   tray popover.** A contact and a group thread can both read as the same name
