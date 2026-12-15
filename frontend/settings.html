@@ -748,6 +748,8 @@
         setQuickAction(typeof values.quick_action === 'string' ? values.quick_action : DEFAULT_QUICK_ACTION);
         setUpdateChannel(values.update_channel);
         els.startUrl.value = values.start_url || '';
+        // The auto-install toggle decides between Install and Download.
+        renderUpdateActions();
       }
 
       function renderBuildIdentity() {
@@ -775,6 +777,38 @@
         }
       }
 
+      // Rust sets __GM_SETTINGS_OS to the OS ("macos", "windows", "linux").
+      // In-place install exists on Windows and macOS only; anything else
+      // (Linux, or no hint) keeps the Download link.
+      function settingsOs() {
+        return typeof window.__GM_SETTINGS_OS === 'string' ? window.__GM_SETTINGS_OS : '';
+      }
+
+      function installOffered() {
+        const os = settingsOs();
+        return (os === 'macos' || os === 'windows') && !!(els.autoInstallUpdates && els.autoInstallUpdates.checked);
+      }
+
+      function setUpdateStatusText(text, className) {
+        if (!els.updateStatus) return;
+        els.updateStatus.textContent = text;
+        els.updateStatus.className = className || 'update-status';
+        els.updateStatus.hidden = false;
+      }
+
+      // Shows the right action buttons for the current update state: Install
+      // (auto-install on, Windows/macOS), else Download (release page), and
+      // Restart once a macOS install is waiting for a relaunch.
+      function renderUpdateActions() {
+        const install = !!availableUpdate && !installFailed && installOffered();
+        if (els.installUpdateBtn) {
+          els.installUpdateBtn.hidden = !install;
+          els.installUpdateBtn.disabled = installing;
+        }
+        if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = !updateReleaseUrl || install;
+        if (els.restartUpdateBtn) els.restartUpdateBtn.hidden = !(restartPending && settingsOs() === 'macos');
+      }
+
       function renderUpdateStatus(result) {
         const info = result || {};
         if (info.currentVersion) appVersionStr = info.currentVersion;
@@ -782,10 +816,15 @@
         if (info.buildDate) buildDate = info.buildDate;
         renderBuildIdentity();
         updateReleaseUrl = null;
-        if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = true;
+        availableUpdate = null;
+        installFailed = false;
+        restartPending = info.status === 'installed_restart_pending';
+        renderUpdateActions();
         if (!els.updateStatus) return;
 
-        if (info.status === 'update_available' && info.latestVersion) {
+        if (restartPending) {
+          setUpdateStatusText('Update installed — quit and reopen to finish.', 'update-status ok');
+        } else if (info.status === 'update_available' && info.latestVersion) {
           els.updateStatus.textContent = 'Update available: v' + info.latestVersion;
           if (info.isPrerelease) {
             els.updateStatus.appendChild(document.createTextNode(' '));
@@ -796,10 +835,11 @@
           }
           els.updateStatus.className = 'update-status available';
           els.updateStatus.hidden = false;
+          availableUpdate = info;
           if (typeof info.releaseUrl === 'string' && info.releaseUrl.startsWith('https://')) {
             updateReleaseUrl = info.releaseUrl;
-            if (els.downloadUpdateBtn) els.downloadUpdateBtn.hidden = false;
           }
+          renderUpdateActions();
         } else if (info.status === 'up_to_date') {
           els.updateStatus.textContent = "You're up to date";
           els.updateStatus.className = 'update-status ok';
@@ -844,6 +884,68 @@
         if (!updateReleaseUrl) return;
         invoke('open_external', { url: updateReleaseUrl }).catch((e) => {
           console.error('Failed to open release page:', e);
+        });
+      }
+
+      function onUpdateProgress(progress) {
+        if (!installing || !progress) return;
+        if (progress.stage === 'installing') {
+          setUpdateStatusText('Installing…');
+        } else if (typeof progress.total === 'number' && progress.total > 0) {
+          const percent = Math.min(100, Math.floor((progress.received * 100) / progress.total));
+          setUpdateStatusText('Downloading update… ' + percent + '%');
+        } else {
+          setUpdateStatusText('Downloading update…');
+        }
+      }
+
+      // Subscribes once to the install's progress events (UPDATE_PROGRESS_EVENT
+      // in lib.rs), the same way @tauri-apps/api's listen() does.
+      function listenForUpdateProgress() {
+        if (progressListener) return progressListener;
+        const internals = window.__TAURI_INTERNALS__;
+        if (!internals || typeof internals.transformCallback !== 'function') return Promise.resolve();
+        const handler = internals.transformCallback((event) => onUpdateProgress(event && event.payload));
+        progressListener = invoke('plugin:event|listen', {
+          event: 'gm-update-progress',
+          target: { kind: 'Any' },
+          handler,
+        }).catch((e) => {
+          console.error('Failed to listen for update progress:', e);
+          progressListener = null;
+        });
+        return progressListener;
+      }
+
+      async function installUpdate() {
+        if (!availableUpdate || installing) return;
+        installing = true;
+        els.checkUpdatesBtn.disabled = true;
+        renderUpdateActions();
+        setUpdateStatusText('Downloading update…');
+        await listenForUpdateProgress();
+        let result = null;
+        try {
+          result = await invoke('install_update');
+        } catch (e) {
+          console.error('Failed to install update:', e);
+        }
+        installing = false;
+        els.checkUpdatesBtn.disabled = false;
+        const status = result && result.status;
+        if (status === 'installed_restart_pending' || status === 'up_to_date') {
+          renderUpdateStatus(result);
+        } else {
+          // Keep the release link so the update can still be fetched by hand.
+          installFailed = true;
+          setUpdateStatusText("Couldn't install the update");
+          renderUpdateActions();
+        }
+      }
+
+      function restartApp() {
+        invoke('plugin:process|restart').catch((e) => {
+          console.error('Failed to restart:', e);
         });
       }
 
@@ -921,7 +1023,7 @@
       }
 
       function init() {
-        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'saveDiagnosticsBtn', 'diagnosticsResult', 'updateCurrentVersion', 'updateStatus', 'checkUpdatesBtn', 'downloadUpdateBtn', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
+        ['status', 'appVersion', 'startUrl', 'resetUrlBtn', 'saveBtn', 'closeBtn', 'saveDiagnosticsBtn', 'diagnosticsResult', 'updateCurrentVersion', 'updateStatus', 'checkUpdatesBtn', 'downloadUpdateBtn', 'installUpdateBtn', 'restartUpdateBtn', 'quickCustomBtn', 'emojiPicker', 'emojiGrid', 'emojiInput', 'emojiUseBtn', 'emojiHint'].concat(TOGGLES.map((t) => t[0])).forEach((id) => {
           els[id] = document.getElementById(id);
         });
         els.themeButtons = document.querySelectorAll('.seg-btn[data-theme-val]');
@@ -986,6 +1088,8 @@
         els.saveDiagnosticsBtn.addEventListener('click', saveDiagnostics);
         els.checkUpdatesBtn.addEventListener('click', checkForUpdates);
         els.downloadUpdateBtn.addEventListener('click', downloadUpdate);
+        els.installUpdateBtn.addEventListener('click', installUpdate);
+        els.restartUpdateBtn.addEventListener('click', restartApp);
         els.saveBtn.addEventListener('click', save);
         els.closeBtn.addEventListener('click', closeWindow);
         document.addEventListener('keydown', handleKeydown);
@@ -1004,6 +1108,7 @@
         ['showNotifications', 'show_notifications', true],
         ['backgroundKeepAlive', 'background_keep_alive', true],
         ['checkUpdates', 'check_updates', true],
+        ['autoInstallUpdates', 'auto_install_updates', true],
       ];
       const root = document.documentElement;
       const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1029,6 +1134,14 @@
       ];
       let statusTimer = null;
       let updateReleaseUrl = null;
+      // Update install state: the update on offer (null if none), whether an
+      // install is running, failed, or waiting for a macOS relaunch, and the
+      // one-time progress event subscription.
+      let availableUpdate = null;
+      let installing = false;
+      let installFailed = false;
+      let restartPending = false;
+      let progressListener = null;
       let updateChannel = 'stable';
       let appVersionStr = '';
       let buildSha = '';
@@ -1245,6 +1358,8 @@
               </div>
             </div>
             <div class="update-actions">
+              <button type="button" id="installUpdateBtn" class="btn primary" hidden>Install update</button>
+              <button type="button" id="restartUpdateBtn" class="btn primary" hidden>Restart</button>
               <button type="button" id="downloadUpdateBtn" class="btn primary" hidden>Download</button>
               <button type="button" id="checkUpdatesBtn" class="btn">Check for updates</button>
             </div>
@@ -1282,6 +1397,24 @@
             </div>
             <label class="switch">
               <input id="checkUpdates" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="row interactive" data-toggle-for="autoInstallUpdates">
+            <div class="row-left">
+              <div class="row-icon icon-green" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
+                </svg>
+              </div>
+              <div class="row-text">
+                <div class="setting-title">Automatically install updates</div>
+                <div class="setting-desc">When an update is found, offer to download, verify, and install it here (Windows and macOS). When off, Download opens the release page instead.</div>
+              </div>
+            </div>
+            <label class="switch">
+              <input id="autoInstallUpdates" type="checkbox" />
               <span class="slider"></span>
             </label>
           </div>

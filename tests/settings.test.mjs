@@ -11,16 +11,45 @@ import { JSDOM } from 'jsdom';
 
 const HTML = readFileSync(new URL('../frontend/settings.html', import.meta.url), 'utf8');
 
-async function loadSettings({ settings = {}, exportDiagnostics, updateStatus, checkForUpdates } = {}) {
+// `os` stands in for the __GM_SETTINGS_OS hint Rust injects into the window
+// ("macos", "windows", "linux"); leaving it out models a window without it.
+// `installUpdate` answers install_update; `emit(event, payload)` delivers a
+// Tauri event to every listener the page registered through
+// plugin:event|listen.
+async function loadSettings({ settings = {}, exportDiagnostics, updateStatus, checkForUpdates, installUpdate, os } = {}) {
     const calls = [];
+    const callbacks = new Map();
+    const listeners = [];
+    let nextCallbackId = 1;
     const dom = new JSDOM(HTML, {
         runScripts: 'dangerously',
         pretendToBeVisual: true,
         beforeParse(window) {
             window.matchMedia = () => ({ matches: false, addEventListener() {} });
+            if (os !== undefined) window.__GM_SETTINGS_OS = os;
             window.__TAURI_INTERNALS__ = {
+                transformCallback(callback) {
+                    const id = nextCallbackId++;
+                    callbacks.set(id, callback);
+                    return id;
+                },
                 invoke(cmd, args) {
+                    if (cmd === 'plugin:event|listen') {
+                        listeners.push({ event: args.event, handler: args.handler });
+                        calls.push({ cmd, args: { event: args.event } });
+                        return Promise.resolve(listeners.length);
+                    }
                     calls.push({ cmd, args: args === undefined ? null : JSON.parse(JSON.stringify(args)) });
+                    if (cmd === 'install_update') {
+                        if (installUpdate) return installUpdate(args);
+                        return Promise.resolve({
+                            currentVersion: '2.0.0',
+                            status: 'installed_restart_pending',
+                            latestVersion: '2.5.0',
+                            releaseUrl: null,
+                            isPrerelease: false,
+                        });
+                    }
                     if (cmd === 'get_settings') {
                         return Promise.resolve({
                             start_in_tray: false,
@@ -32,6 +61,7 @@ async function loadSettings({ settings = {}, exportDiagnostics, updateStatus, ch
                             quick_action: '👍',
                             launch_at_login: false,
                             check_updates: true,
+                            auto_install_updates: true,
                             update_channel: 'stable',
                             ...settings,
                         });
@@ -82,6 +112,11 @@ async function loadSettings({ settings = {}, exportDiagnostics, updateStatus, ch
         calls,
         sent(cmd) {
             return calls.filter((c) => c.cmd === cmd).map((c) => c.args);
+        },
+        emit(event, payload) {
+            listeners
+                .filter((l) => l.event === event)
+                .forEach((l) => callbacks.get(l.handler)({ event, id: 1, payload }));
         },
         close() {
             window.close();
@@ -419,4 +454,190 @@ test('Updates section renders -dev.N prerelease version, Pre-release badge, and 
     downloadBtn.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(s.sent('open_external'), [{ url: releaseUrl }]);
+});
+
+
+// --- In-app update install ---
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const AVAILABLE_UPDATE = {
+    currentVersion: '2.0.0',
+    buildSha: 'abc1234',
+    buildDate: '2026-12-01',
+    status: 'update_available',
+    latestVersion: '2.5.0',
+    releaseUrl: 'https://github.com/ebev/Google-Messages-Desktop/releases/tag/v2.5.0',
+    isPrerelease: false,
+};
+
+test('Automatically install updates toggle exists under the auto-check toggle, defaults on, and round-trips', async (t) => {
+    const s = await loadSettings({ settings: { auto_install_updates: undefined } });
+    t.after(s.close);
+
+    const toggle = s.document.getElementById('autoInstallUpdates');
+    assert.ok(toggle, 'auto-install toggle exists');
+    assert.equal(toggle.checked, true, 'defaults to on when the setting is missing');
+
+    const rows = [...s.document.querySelectorAll('.row[data-toggle-for]')].map((r) => r.getAttribute('data-toggle-for'));
+    assert.equal(rows[rows.indexOf('checkUpdates') + 1], 'autoInstallUpdates', 'sits directly under Check for updates automatically');
+    const row = s.document.querySelector('.row[data-toggle-for="autoInstallUpdates"]');
+    assert.match(row.textContent, /Automatically install updates/);
+
+    toggle.checked = false;
+    toggle.dispatchEvent(new s.window.Event('change', { bubbles: true }));
+    await tick();
+    const saved = s.sent('set_settings');
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].settings.auto_install_updates, false);
+    assert.equal(saved[0].settings.check_updates, true, 'auto-check is a separate setting');
+    assert.equal(toggle.checked, false, 'applyForm keeps the saved off state');
+
+    const off = await loadSettings({ settings: { auto_install_updates: false } });
+    t.after(off.close);
+    assert.equal(off.document.getElementById('autoInstallUpdates').checked, false, 'a saved off value loads as off');
+});
+
+test('Available update with auto-install on (macOS) offers Install update and hides Download', async (t) => {
+    const s = await loadSettings({ os: 'macos', updateStatus: AVAILABLE_UPDATE });
+    t.after(s.close);
+
+    const installBtn = s.document.getElementById('installUpdateBtn');
+    const downloadBtn = s.document.getElementById('downloadUpdateBtn');
+    assert.ok(installBtn, 'Install update button exists');
+    assert.equal(installBtn.hidden, false, 'Install update is offered');
+    assert.equal(installBtn.textContent.trim(), 'Install update');
+    assert.equal(downloadBtn.hidden, true, 'Download is hidden while Install is offered');
+    assert.equal(s.document.getElementById('updateStatus').textContent.trim(), 'Update available: v2.5.0');
+
+    const win = await loadSettings({ os: 'windows', updateStatus: AVAILABLE_UPDATE });
+    t.after(win.close);
+    assert.equal(win.document.getElementById('installUpdateBtn').hidden, false, 'Windows offers Install too');
+    assert.equal(win.document.getElementById('downloadUpdateBtn').hidden, true);
+});
+
+test('Install update invokes install_update, shows download progress, then a restart prompt on macOS', async (t) => {
+    let finishInstall;
+    const s = await loadSettings({
+        os: 'macos',
+        updateStatus: AVAILABLE_UPDATE,
+        installUpdate: () =>
+            new Promise((resolve) => {
+                finishInstall = resolve;
+            }),
+    });
+    t.after(s.close);
+
+    const installBtn = s.document.getElementById('installUpdateBtn');
+    const checkBtn = s.document.getElementById('checkUpdatesBtn');
+    const restartBtn = s.document.getElementById('restartUpdateBtn');
+    const statusEl = s.document.getElementById('updateStatus');
+    assert.ok(restartBtn, 'Restart button exists');
+    assert.equal(restartBtn.hidden, true, 'Restart is hidden before an install');
+
+    installBtn.click();
+    await tick();
+
+    assert.equal(s.sent('install_update').length, 1, 'install_update was invoked once');
+    assert.deepEqual(s.sent('plugin:event|listen'), [{ event: 'gm-update-progress' }], 'listens for progress events');
+    assert.equal(installBtn.disabled, true, 'Install is disabled while running');
+    assert.equal(checkBtn.disabled, true, 'Check for updates is disabled while running');
+    assert.match(statusEl.textContent, /Downloading update…/);
+
+    s.emit('gm-update-progress', { stage: 'downloading', received: 420, total: 1000 });
+    assert.match(statusEl.textContent, /42%/, 'shows the download percentage');
+
+    s.emit('gm-update-progress', { stage: 'installing', received: 1000, total: null });
+    assert.match(statusEl.textContent, /Installing…/);
+
+    finishInstall({
+        currentVersion: '2.0.0',
+        status: 'installed_restart_pending',
+        latestVersion: '2.5.0',
+        releaseUrl: null,
+        isPrerelease: false,
+    });
+    await tick();
+
+    assert.equal(statusEl.textContent.trim(), 'Update installed — quit and reopen to finish.');
+    assert.equal(restartBtn.hidden, false, 'Restart is offered on macOS');
+    assert.equal(installBtn.hidden, true, 'Install is gone once installed');
+    assert.equal(checkBtn.disabled, false, 'Check for updates is re-enabled');
+
+    restartBtn.click();
+    await tick();
+    assert.equal(s.sent('plugin:process|restart').length, 1, 'Restart calls the process plugin');
+});
+
+test('Restart prompt stays hidden on Windows, where the installer relaunches the app', async (t) => {
+    const s = await loadSettings({ os: 'windows', updateStatus: AVAILABLE_UPDATE });
+    t.after(s.close);
+
+    s.document.getElementById('installUpdateBtn').click();
+    await tick();
+    assert.equal(s.sent('install_update').length, 1);
+    assert.equal(s.document.getElementById('restartUpdateBtn').hidden, true);
+});
+
+test('Auto-install off keeps the Download flow exactly as before', async (t) => {
+    const s = await loadSettings({
+        os: 'macos',
+        settings: { auto_install_updates: false },
+        updateStatus: AVAILABLE_UPDATE,
+    });
+    t.after(s.close);
+
+    const installBtn = s.document.getElementById('installUpdateBtn');
+    const downloadBtn = s.document.getElementById('downloadUpdateBtn');
+    assert.equal(installBtn.hidden, true, 'Install is not offered');
+    assert.equal(downloadBtn.hidden, false, 'Download is the action');
+    assert.equal(downloadBtn.textContent.trim(), 'Download');
+
+    downloadBtn.click();
+    await tick();
+    assert.deepEqual(s.sent('open_external'), [{ url: AVAILABLE_UPDATE.releaseUrl }]);
+    assert.equal(s.sent('install_update').length, 0);
+
+    // Turning the toggle on re-offers Install for the update already shown.
+    const toggle = s.document.getElementById('autoInstallUpdates');
+    toggle.checked = true;
+    toggle.dispatchEvent(new s.window.Event('change', { bubbles: true }));
+    await tick();
+    assert.equal(installBtn.hidden, false);
+    assert.equal(downloadBtn.hidden, true);
+});
+
+test('Install failure says so and leaves Download available to open the release page', async (t) => {
+    for (const installUpdate of [
+        () => Promise.resolve({ currentVersion: '2.0.0', status: 'error', latestVersion: null, releaseUrl: null, isPrerelease: false }),
+        () => Promise.reject(new Error('ipc failed')),
+    ]) {
+        const s = await loadSettings({ os: 'macos', updateStatus: AVAILABLE_UPDATE, installUpdate });
+        t.after(s.close);
+
+        s.document.getElementById('installUpdateBtn').click();
+        await tick();
+
+        const statusEl = s.document.getElementById('updateStatus');
+        const downloadBtn = s.document.getElementById('downloadUpdateBtn');
+        assert.equal(statusEl.hidden, false);
+        assert.equal(statusEl.textContent.trim(), "Couldn't install the update");
+        assert.equal(downloadBtn.hidden, false, 'Download stays available');
+        assert.equal(s.document.getElementById('restartUpdateBtn').hidden, true);
+        assert.equal(s.document.getElementById('checkUpdatesBtn').disabled, false);
+
+        downloadBtn.click();
+        await tick();
+        assert.deepEqual(s.sent('open_external'), [{ url: AVAILABLE_UPDATE.releaseUrl }]);
+    }
+});
+
+test('Linux (or no platform hint) never offers Install; Download stays the action', async (t) => {
+    for (const os of ['linux', undefined]) {
+        const s = await loadSettings({ os, updateStatus: AVAILABLE_UPDATE });
+        t.after(s.close);
+
+        assert.equal(s.document.getElementById('autoInstallUpdates').checked, true, 'setting is on');
+        assert.equal(s.document.getElementById('installUpdateBtn').hidden, true, `no Install on ${os}`);
+        assert.equal(s.document.getElementById('downloadUpdateBtn').hidden, false, `Download on ${os}`);
+    }
 });
