@@ -47,9 +47,10 @@ block2 = "0.6"
 
 # Windows-only: needed to auto-grant WebView2 microphone/camera/notification
 # permission requests so calls and notifications work without prompts. Version
-# pinned to match what wry 0.55 uses, so the COM types unify.
+# follows what wry uses so the COM types unify — wry 0.57 (tauri 2.12) is
+# built on webview2-com 0.39.
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.38"
+webview2-com = "0.39"
 # Native toast notifications (reply field and buttons) and the registry entry
 # that gives them the app's name and icon. Same version Tauri already uses.
 windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "Foundation_Collections", "UI_Notifications", "Win32_System_Registry"] }
