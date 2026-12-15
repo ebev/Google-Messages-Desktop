@@ -819,16 +819,24 @@
         return avatar;
       }
 
+      // A conversation's identity is its link when it has one: two chats can
+      // share a display name (a contact and a group thread, say), and only the
+      // link tells them apart. Rows without a link fall back to their name.
+      function conversationKey(conv) {
+        if (!conv) return '';
+        return conv.href ? conv.href : 'title:' + conv.title;
+      }
+
       function selectedConversation() {
         for (let i = 0; i < conversations.length; i++) {
-          if (conversations[i].title === selectedTitle) return conversations[i];
+          if (conversationKey(conversations[i]) === selectedKey) return conversations[i];
         }
         return null;
       }
 
-      function select(title) {
+      function select(conv) {
         saveDraft();
-        selectedTitle = title;
+        selectedKey = conversationKey(conv);
         render();
         focusReply();
       }
@@ -837,11 +845,11 @@
         if (!conversations.length) return;
         let i = conversations.indexOf(selectedConversation());
         i = Math.max(0, Math.min(conversations.length - 1, i + step));
-        select(conversations[i].title);
+        select(conversations[i]);
       }
 
       function saveDraft() {
-        if (selectedTitle && els.input) drafts[selectedTitle] = els.input.value;
+        if (selectedKey && els.input) drafts[selectedKey] = els.input.value;
       }
 
       function focusReply() {
@@ -863,7 +871,7 @@
         input.type = 'text';
         input.placeholder = 'Reply…';
         input.maxLength = 2000;
-        input.value = drafts[conv.title] || '';
+        input.value = drafts[conversationKey(conv)] || '';
         input.disabled = !conv.canReply || elsewhere || !!pending;
         input.addEventListener('input', saveDraft);
         const sendBtn = element('button', 'btn send');
@@ -937,9 +945,9 @@
           reportHeight();
           return;
         }
-        if (!selectedConversation()) selectedTitle = conversations[0].title;
+        if (!selectedConversation()) selectedKey = conversationKey(conversations[0]);
         conversations.forEach(function (conv) {
-          const selected = conv.title === selectedTitle;
+          const selected = conversationKey(conv) === selectedKey;
           const card = element('div', 'conv' + (selected ? ' selected' : '') + (conv.unread ? ' unread' : ''));
           card.title = 'Double-click to open in Messages';
           card.appendChild(buildAvatar(conv));
@@ -954,11 +962,11 @@
           if (selected) {
             body.appendChild(buildReplyPanel(conv));
           } else {
-            card.addEventListener('click', function () { select(conv.title); });
+            card.addEventListener('click', function () { select(conv); });
           }
           card.appendChild(body);
           card.addEventListener('dblclick', function () {
-            selectedTitle = conv.title;
+            selectedKey = conversationKey(conv);
             runAction('open', '');
           });
           els.list.appendChild(card);
@@ -1023,17 +1031,20 @@
         if (!conv || pending) return;
         const href = conv.href || '';
         if (action === 'open') {
-          invoke('popover_action', { title: conv.title, action: 'open', text: '' }).catch(function () {});
+          const openArgs = { title: conv.title, action: 'open', text: '' };
+          if (href) openArgs.href = href;
+          invoke('popover_action', openArgs).catch(function () {});
           return;
         }
-        pending = { title: conv.title, href: href, action: action, text: text };
+        pending = { key: conversationKey(conv), title: conv.title, href: href, action: action, text: text };
         setStatus(pendingStatus(conv, action), '');
         render();
         pendingTimer = setTimeout(function () {
           finishAction(false, 'No response from Messages. Open it to check.');
         }, ACTION_TIMEOUT_MS);
         const args = { title: conv.title, action: action, text: text };
-        if (action === 'mark_read' && href) args.href = href;
+        // The row's link identifies it when two conversations share a name.
+        if (href) args.href = href;
         invoke('popover_action', args).catch(function () {
           finishAction(false, 'Could not reach Messages.');
         });
@@ -1047,8 +1058,8 @@
         pendingTimer = null;
         // render() refills the box from the drafts, so dropping the sent text
         // clears it (an emoji sent with the quick action leaves it alone).
-        if (ok && done.action === 'reply' && (drafts[done.title] || '').trim() === done.text) {
-          delete drafts[done.title];
+        if (ok && done.action === 'reply' && (drafts[done.key] || '').trim() === done.text) {
+          delete drafts[done.key];
         }
         setStatus(message, ok ? 'ok' : 'err');
         render();
@@ -1291,7 +1302,7 @@
       let loaded = false;
       // The content height last sent to Rust.
       let reportedHeight = 0;
-      let selectedTitle = null;
+      let selectedKey = null;
       // The page's connection state (see CONNECTION_LABELS); '' until known.
       let connection = '';
       // Unsent text per conversation, kept while the popover lives.
