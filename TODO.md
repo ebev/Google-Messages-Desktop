@@ -303,6 +303,8 @@
   Dependency note: this batch moved the tree to tauri 2.12, which required
   bumping our direct `webview2-com` (0.38 → 0.39) and `windows`
   (0.61 → 0.62) to keep the COM/WinRT types unified.
+- [x] **First manual hop done:** `2.1.0-dev.2` installed on the owner's
+  machine (the pre-updater → updater-era download, once).
 - [ ] **Device checks (Windows x64 and arm64):**
   - With a newer release published and auto-install on: **Install update**
     shown, **Download** hidden.
