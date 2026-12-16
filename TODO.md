@@ -305,6 +305,10 @@
   (0.61 → 0.62) to keep the COM/WinRT types unified.
 - [x] **First manual hop done:** `2.1.0-dev.2` installed on the owner's
   machine (the pre-updater → updater-era download, once).
+- [x] **In-app install passed on real hardware:** from `2.1.0-dev.2`,
+  Settings → Updates → **Install update** fetched `latest.json`, verified the
+  minisign signature, downloaded and installed in place, and relaunched into
+  `2.1.0-dev.3` — no manual download, no "Uninstall before installing" page.
 - [ ] **Device checks (Windows x64 and arm64):**
   - With a newer release published and auto-install on: **Install update**
     shown, **Download** hidden.
