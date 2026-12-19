@@ -1156,9 +1156,13 @@ test('the drag cursor listener never cancels or stops the drag', (t) => {
 // `button.menu-button` in the row that opens a menu of `role="menuitem"`
 // buttons in an overlay. "Mark as read" flips the row's unread attribute (and
 // is only offered when `markReadItem` is true, as on builds that have it);
-// "Delete" removes the row, so a wrong click would show up in the assertions.
-// Escape closes the menu. Returns the ids of the rows whose menu was opened.
-function addRowMenus(page, { markReadItem = true, onMarkRead = null } = {}) {
+// `markUnreadItem` renders "Mark as unread" instead — the menu of a
+// conversation Messages already holds as read, its sidebar row stale — and
+// `onMenuOpen` runs as the menu opens, standing in for the state refresh that
+// click pulls. "Delete" removes the row, so a wrong click would show up in
+// the assertions. Escape closes the menu. Returns the ids of the rows whose
+// menu was opened.
+function addRowMenus(page, { markReadItem = true, markUnreadItem = false, onMarkRead = null, onMenuOpen = null } = {}) {
     const { document } = page;
     const opened = [];
     for (const row of document.querySelectorAll('mws-conversation-list-item')) {
@@ -1174,9 +1178,10 @@ function addRowMenus(page, { markReadItem = true, onMarkRead = null } = {}) {
                 '<button role="menuitem">Archive</button>' +
                 (markReadItem
                     ? '<button role="menuitem"> Mark as read </button>'
-                    : '<button role="menuitem">Mark as unread</button>') +
+                    : (markUnreadItem ? '<button role="menuitem">Mark as unread</button>' : '')) +
                 '<button role="menuitem">Delete</button></div>';
             document.body.appendChild(overlay);
+            if (onMenuOpen) onMenuOpen(row.id);
             const close = () => overlay.remove();
             overlay.querySelectorAll('[role="menuitem"]').forEach((item) => {
                 item.addEventListener('click', () => {
@@ -1293,6 +1298,55 @@ test('a conversation that is already read is left alone', async (t) => {
     assert.deepEqual(menus.opened, []);
     assert.deepEqual(opened.opens, []);
     assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'mark_read', ok: true, detail: 'Already read', resolved: 'title' });
+});
+
+test('a stale unread row whose menu offers "Mark as unread" is read once the menu pulls the state, without latching the menu', async (t) => {
+    const page = loadPage({ title: '(1) Messages', unread: ['bob'] });
+    t.after(page.close);
+    addConversationUi(page);
+    const opened = addOpenMarksRead(page);
+    click(page.window, page.document.getElementById('alice'));
+    opened.opens.length = 0;
+    // Messages already holds Bob as read (it was read on the phone); the
+    // sidebar row is stale. Opening the menu is what refreshes it.
+    const menus = addRowMenus(page, {
+        markReadItem: false,
+        markUnreadItem: true,
+        onMenuOpen(id) { setUnread(page.window, id, false); },
+    });
+
+    assert.equal(await page.window.__gmPopoverAction('Bob', 'mark_read', ''), true);
+    assert.deepEqual(menus.opened, ['bob']);
+    assert.deepEqual(opened.opens, [], 'nothing was opened');
+    assert.equal(page.document.getElementById('bob').getAttribute('data-e2e-is-unread'), 'false');
+    assert.equal(selectedId(page), 'alice');
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Bob', action: 'mark_read', ok: true, detail: 'Marked as read', resolved: 'title' });
+
+    // That menu did not count as lacking the item: another unread row still
+    // goes through its own menu.
+    setUnread(page.window, 'alice', true);
+    assert.equal(await page.window.__gmPopoverAction('Alice', 'mark_read', ''), true);
+    assert.deepEqual(menus.opened, ['bob', 'alice']);
+});
+
+test('an unread conversation the window already shows is stepped away from and opened again to mark it read', async (t) => {
+    const page = loadPage();
+    t.after(page.close);
+    const links = addConversationLinks(page);
+    addRowMenus(page, { markReadItem: false });
+    // The window is on Alice when a message arrives while it is hidden: the
+    // page still shows Alice, while her row is unread (and her row menu, as
+    // the page holds her open conversation as read, offers "Mark as unread").
+    click(page.window, page.document.querySelector('#alice a'));
+    setUnread(page.window, 'alice', true);
+    links.opens.length = 0;
+
+    assert.equal(await page.window.__gmPopoverAction('Alice', 'mark_read', ''), true);
+    assert.deepEqual(links.opens, ['bob', 'alice'], 'stepped to a read conversation, then opened Alice again');
+    assert.equal(page.window.location.pathname, '/web/conversations/alice');
+    assert.equal(selectedId(page), 'alice');
+    assert.equal(page.document.getElementById('alice').getAttribute('data-e2e-is-unread'), 'false');
+    assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'mark_read', ok: true, detail: 'Marked as read', resolved: 'title' });
 });
 
 test('mark read refuses a title shared by two conversations, and an unknown one', async (t) => {

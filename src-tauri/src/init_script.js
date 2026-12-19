@@ -1259,7 +1259,11 @@
     // "Mark as read" (remembered for this page, so no further menus are
     // opened for nothing), or the row did not flip. The menu is closed again
     // whatever happens. Only an item labelled exactly "Mark as read" is ever
-    // clicked.
+    // clicked. A menu that offers "Mark as unread" instead says Messages
+    // already holds the conversation as read (it was read on another device
+    // and this row is stale): the menu is closed, the row gets a moment to
+    // catch up on the state the menu just pulled, and the menu is not
+    // remembered as lacking the item.
     function markRowReadViaMenu(row) {
         if (rowMenuMarkReadUnavailable) return Promise.resolve(false);
         let button = null;
@@ -1275,11 +1279,24 @@
             if (!items.length) return null;
             const matches = items.filter(function (el) { return MARK_READ_ITEM_RE.test(menuItemLabel(el)); });
             if (matches.length === 1) return matches[0];
+            // A menu that offers "Mark as unread" says Messages already holds
+            // the conversation as read: the sidebar row lagged behind a read
+            // on another device. Opening the menu pulled the fresh state, so
+            // close it and let the row follow — not a menu without the item.
+            const stale = items.filter(function (el) { return MARK_UNREAD_ITEM_RE.test(menuItemLabel(el)); });
+            if (stale.length === 1) return 'already-read';
             // The menu is open without the item; give it a moment to finish
             // rendering before taking that as the answer.
             if (!itemsSeenAt) itemsSeenAt = Date.now();
             return Date.now() - itemsSeenAt >= MENU_RENDER_GRACE_MS ? 'no-item' : null;
         }, MENU_STEP_TIMEOUT_MS).then(function (found) {
+            if (found === 'already-read') {
+                return closeOpenMenu().then(function () {
+                    return waitFor(function () {
+                        return isConversationItemUnread(row) ? null : true;
+                    }, ACTION_TIMEOUT_MS);
+                }).then(function (read) { return !!read; });
+            }
             if (!found || found === 'no-item') {
                 if (found === 'no-item') rowMenuMarkReadUnavailable = true;
                 return closeOpenMenu().then(function () { return false; });
@@ -1293,10 +1310,29 @@
         });
     }
 
+    // The page already showing this row's conversation does not count as
+    // having opened it, and such a row can still read unread (a message came
+    // while the window was hidden, and Messages' own row menu then offers
+    // "Mark as unread"). Step to a conversation that is already read, so
+    // that coming back to this row is an opening that marks it read; a read
+    // conversation changes nothing when opened.
+    function leaveOpenConversation(row) {
+        if (!isConversationOpen(row)) return Promise.resolve(false);
+        const items = document.querySelectorAll('mws-conversation-list-item');
+        let other = null;
+        for (let i = 0; i < items.length && !other; i++) {
+            if (items[i] !== row && !isConversationItemUnread(items[i])) other = items[i];
+        }
+        if (!other) return Promise.resolve(false);
+        return openConversationRow(other, null).then(function (opened) { return !!opened; });
+    }
+
     // Marks this unread row read by opening its conversation. Resolves to
     // true once the row shows read.
     function markRowReadByOpening(row) {
-        return openConversationRow(row, null).then(function (opened) {
+        return leaveOpenConversation(row).then(function () {
+            return openConversationRow(row, null);
+        }).then(function (opened) {
             if (!opened) return false;
             return waitFor(function () {
                 return isConversationItemUnread(row) ? null : true;
@@ -2339,6 +2375,9 @@
     ];
     const MENU_ITEM_SELECTOR = '[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item';
     const MARK_READ_ITEM_RE = /^mark as read$/i;
+    // The item a conversation Messages already holds as read offers instead:
+    // the sidebar row lagged behind a read that happened on another device.
+    const MARK_UNREAD_ITEM_RE = /^mark as unread$/i;
     // How long the menu gets to open or close, and how long an open menu gets
     // to finish rendering before it is taken to lack "Mark as read".
     const MENU_STEP_TIMEOUT_MS = 1500;
