@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "google-messages"
-version = "2.1.0-dev.4"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "block2",

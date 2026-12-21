@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-21
+
 ### Added
 - **In-app update install on Windows and macOS (`tauri-plugin-updater`).**
   When **Check for updates** (or the launch check) finds a newer release,
@@ -43,6 +45,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain" is superseded.** The updater's minisign signature check is
   independent of OS code signing, so this release ships in-place updates on
   the same ad-hoc-signed (macOS) and unsigned (Windows) builds.
+
+### Fixed
+- **Popover "✓ Mark read" now works for a conversation the window is already
+  showing, and for a row that lags behind a read.** A chat left open in the
+  (hidden) window can still show unread in its sidebar row after a new
+  message; its row menu then offers **Mark as unread** instead of **Mark as
+  read**, and **✓ Mark read** failed with "Could not mark as read" — the menu
+  had no item to click, was remembered for the rest of the page as not
+  offering one (disabling the menu path for every later conversation), and
+  the opening fallback did nothing because the page was already on that
+  conversation. A row menu offering **Mark as unread** is now taken to mean
+  Messages already holds the conversation as read: the menu is closed and
+  the row is given a moment to catch up, without latching the menu. When the
+  unread row is the open conversation, mark-read now steps to a read
+  conversation and opens the row again, since opening is what marks it read.
 
 ### Known caveats
 - **2.0.1 and older have no updater**, so moving from them to the first
