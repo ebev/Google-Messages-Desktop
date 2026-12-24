@@ -208,6 +208,11 @@ static BADGED_TRAY_ICON: OnceLock<IconData> = OnceLock::new();
 // Tracks the main window's zoom percentage (100 = 1.0x, clamped to 50..=250).
 static ZOOM_PERCENT: AtomicU32 = AtomicU32::new(100);
 
+// Tracks the main window's last maximized state on Windows so the custom
+// Maximize/Restore titlebar button stays in sync across snaps and shortcuts.
+#[cfg(windows)]
+static LAST_MAIN_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+
 // Live runtime flags mirrored from Settings and page state:
 static SHOW_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
 static BACKGROUND_KEEP_ALIVE: AtomicBool = AtomicBool::new(true);
@@ -1698,6 +1703,43 @@ fn theme_bg_color(theme: tauri::Theme) -> tauri::window::Color {
     }
 }
 
+// Selects the main window's overlay titlebar mode for the current OS.
+// Linux keeps native window decorations.
+const fn main_window_titlebar_mode() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(windows)]
+    {
+        "windows"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        "none"
+    }
+}
+
+// Builds the main webview initialization script with persisted runtime defaults
+// and the top-frame overlay titlebar mode flag.
+fn build_main_init_script(
+    show_notifications: bool,
+    background_keep_alive: bool,
+    titlebar_mode: &str,
+) -> String {
+    let mode_json = serde_json::to_string(titlebar_mode).unwrap_or_else(|_| "\"none\"".to_string());
+    let script = INIT_SCRIPT
+        .replace(
+            "__GM_NOTIFICATIONS_DEFAULT__",
+            &show_notifications.to_string(),
+        )
+        .replace(
+            "__GM_KEEP_ALIVE_DEFAULT__",
+            &background_keep_alive.to_string(),
+        );
+    format!("if (window === window.top) {{ window.__GM_TITLEBAR_MODE = {mode_json}; }}\n{script}")
+}
+
 // Starts a window builder with everything the main and settings windows share:
 // the theme override, a theme-matched background, and (on Windows) the
 // WebView2 options. Both windows use one WebView2 userDataFolder environment,
@@ -2687,8 +2729,12 @@ fn apply_zoom_action(app: &tauri::AppHandle, action: &str) {
         _ => cur,
     };
     ZOOM_PERCENT.store(next, Ordering::Relaxed);
+    let factor = next as f64 / 100.0;
     if let Some(window) = main_window(app) {
-        let _ = window.set_zoom(next as f64 / 100.0);
+        let _ = window.set_zoom(factor);
+        let _ = window.eval(format!(
+            "window.__gmSyncWindowChrome && window.__gmSyncWindowChrome({{ zoom: {factor} }});"
+        ));
     }
 }
 
@@ -3802,7 +3848,7 @@ fn set_settings(app: tauri::AppHandle, mut settings: Settings) {
     eval_in_main(
         &app,
         &format!(
-            "window.__GM_SHOW_NOTIFICATIONS = {}; window.__GM_BACKGROUND_KEEP_ALIVE = {};",
+            "window.__GM_SHOW_NOTIFICATIONS = {}; window.__GM_BACKGROUND_KEEP_ALIVE = {}; window.__gmSyncTitlebarTheme && window.__gmSyncTitlebarTheme();",
             settings.show_notifications, settings.background_keep_alive
         ),
     );
@@ -4189,15 +4235,11 @@ fn build_main_window(
     let (width, height) = saved_geom
         .map(|s| (s.width.max(MIN_MAIN_SIZE.0), s.height.max(MIN_MAIN_SIZE.1)))
         .unwrap_or(DEFAULT_MAIN_SIZE);
-    let init_script = INIT_SCRIPT
-        .replace(
-            "__GM_NOTIFICATIONS_DEFAULT__",
-            &settings.show_notifications.to_string(),
-        )
-        .replace(
-            "__GM_KEEP_ALIVE_DEFAULT__",
-            &settings.background_keep_alive.to_string(),
-        );
+    let init_script = build_main_init_script(
+        settings.show_notifications,
+        settings.background_keep_alive,
+        main_window_titlebar_mode(),
+    );
     let explicit_theme = parse_theme(settings.theme.as_deref());
 
     let mut builder = themed_window_builder(
@@ -4216,10 +4258,32 @@ fn build_main_window(
     // page would only ever see the drag, never the files.
     .disable_drag_drop_handler()
     .initialization_script_for_all_frames(&init_script);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    #[cfg(windows)]
+    {
+        builder = builder.decorations(false).shadow(true);
+    }
     #[cfg(not(target_os = "macos"))]
     {
         builder = builder.skip_taskbar(settings.start_in_tray);
     }
+
+    builder = builder.on_page_load(|window, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            let zoom = ZOOM_PERCENT.load(Ordering::Relaxed) as f64 / 100.0;
+            let maximized = window.is_maximized().unwrap_or(false);
+            #[cfg(windows)]
+            LAST_MAIN_MAXIMIZED.store(maximized, Ordering::Relaxed);
+            let _ = window.eval(format!(
+                "window.__gmSyncWindowChrome && window.__gmSyncWindowChrome({{ zoom: {zoom}, maximized: {maximized} }});"
+            ));
+        }
+    });
 
     // Native new-window requests (all frames): Messages links navigate the
     // main window, other http(s) links open in the OS default browser.
@@ -4254,6 +4318,8 @@ fn build_main_window(
     }
 
     let window = builder.build()?;
+    #[cfg(windows)]
+    LAST_MAIN_MAXIMIZED.store(window.is_maximized().unwrap_or(false), Ordering::Relaxed);
     if explicit_theme.is_none() {
         if let Ok(os_theme) = window.theme() {
             let _ = window.set_background_color(Some(theme_bg_color(os_theme)));
@@ -4327,10 +4393,34 @@ pub fn run() {
                 }
                 return;
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == MAIN_WINDOW {
-                    hide_main_window(window.app_handle());
-                    api.prevent_close();
+            if window.label() == MAIN_WINDOW {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        hide_main_window(window.app_handle());
+                        api.prevent_close();
+                    }
+                    tauri::WindowEvent::ThemeChanged(theme) => {
+                        if let Some(main) = main_window(window.app_handle()) {
+                            let _ = main.set_background_color(Some(theme_bg_color(*theme)));
+                        }
+                        eval_in_main(
+                            window.app_handle(),
+                            "window.__gmSyncTitlebarTheme && window.__gmSyncTitlebarTheme();",
+                        );
+                    }
+                    #[cfg(windows)]
+                    tauri::WindowEvent::Resized(_) => {
+                        let maximized = window.is_maximized().unwrap_or(false);
+                        if LAST_MAIN_MAXIMIZED.swap(maximized, Ordering::Relaxed) != maximized {
+                            eval_in_main(
+                                window.app_handle(),
+                                &format!(
+                                    "window.__gmSyncWindowChrome && window.__gmSyncWindowChrome({{ maximized: {maximized} }});"
+                                ),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -7191,5 +7281,53 @@ mod tests {
             "assets": []
         }"#;
         assert_eq!(parse_latest_release_json(empty_latest), None);
+    }
+
+    #[test]
+    fn main_window_titlebar_mode_matches_target_os() {
+        let expected = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            "none"
+        };
+        assert_eq!(main_window_titlebar_mode(), expected);
+    }
+
+    #[test]
+    fn build_main_init_script_sets_mode_and_replaces_placeholders() {
+        let script = build_main_init_script(false, true, "windows");
+        assert!(
+            script.starts_with(
+                "if (window === window.top) { window.__GM_TITLEBAR_MODE = \"windows\"; }\n"
+            ),
+            "expected top-frame titlebar mode prefix"
+        );
+        assert!(!script.contains("__GM_NOTIFICATIONS_DEFAULT__"));
+        assert!(!script.contains("__GM_KEEP_ALIVE_DEFAULT__"));
+        assert!(script.contains("window.__GM_SHOW_NOTIFICATIONS = false;"));
+        assert!(script.contains("window.__GM_BACKGROUND_KEEP_ALIVE = true;"));
+    }
+
+    #[test]
+    fn capabilities_allow_overlay_window_controls() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json is valid JSON");
+        let perms = capability["permissions"]
+            .as_array()
+            .expect("permissions is an array");
+        for needed in [
+            "core:window:allow-start-dragging",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-close",
+        ] {
+            assert!(
+                perms.iter().any(|p| p.as_str() == Some(needed)),
+                "missing capability permission {needed}"
+            );
+        }
     }
 }

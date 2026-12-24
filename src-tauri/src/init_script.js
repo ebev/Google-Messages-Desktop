@@ -497,7 +497,7 @@
             btn.dataset.anchored = '1';
         } else if (!btn.isConnected) {
             btn.style.cssText = GEAR_BASE_CSS +
-                'position:fixed;top:14px;right:64px;z-index:2147483647;';
+                'position:fixed;top:calc(var(--gm-titlebar-h, 0px) + 14px);right:64px;z-index:2147483645;';
             btn.dataset.anchored = '0';
             document.body.appendChild(btn);
         }
@@ -517,6 +517,458 @@
             '  -webkit-user-drag: none;' +
             '}';
         (document.head || document.documentElement).appendChild(style);
+    }
+
+    // --- Overlay titlebar (drag strip + Windows caption buttons) ---
+    function makeSvgIcon(buildChildren) {
+        const svgNs = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNs, 'svg');
+        svg.setAttribute('viewBox', '0 0 10 10');
+        svg.setAttribute('aria-hidden', 'true');
+        buildChildren(svg, svgNs);
+        return svg;
+    }
+
+    function makeTitlebarButton(id, className, label, iconFactory, onClick) {
+        const btn = document.createElement('button');
+        btn.id = id;
+        btn.type = 'button';
+        btn.className = className;
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('data-tauri-drag-region', 'false');
+        if (iconFactory) {
+            btn.appendChild(iconFactory());
+        }
+        btn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            onClick();
+        });
+        return btn;
+    }
+
+    function makeMinimizeIcon() {
+        return makeSvgIcon(function (svg, ns) {
+            const line = document.createElementNS(ns, 'line');
+            line.setAttribute('x1', '0');
+            line.setAttribute('y1', '5');
+            line.setAttribute('x2', '10');
+            line.setAttribute('y2', '5');
+            line.setAttribute('stroke', 'currentColor');
+            line.setAttribute('stroke-width', '1');
+            svg.appendChild(line);
+        });
+    }
+
+    function makeMaximizeIcon() {
+        const svg = makeSvgIcon(function (el, ns) {
+            const rect = document.createElementNS(ns, 'rect');
+            rect.setAttribute('x', '0.5');
+            rect.setAttribute('y', '0.5');
+            rect.setAttribute('width', '9');
+            rect.setAttribute('height', '9');
+            rect.setAttribute('fill', 'none');
+            rect.setAttribute('stroke', 'currentColor');
+            rect.setAttribute('stroke-width', '1');
+            el.appendChild(rect);
+        });
+        svg.dataset.icon = 'maximize';
+        return svg;
+    }
+
+    function makeRestoreIcon() {
+        const svg = makeSvgIcon(function (el, ns) {
+            const back = document.createElementNS(ns, 'path');
+            back.setAttribute('d', 'M2.5 2.5V0.5H9.5V7.5H7.5');
+            back.setAttribute('fill', 'none');
+            back.setAttribute('stroke', 'currentColor');
+            back.setAttribute('stroke-width', '1');
+            el.appendChild(back);
+            const front = document.createElementNS(ns, 'rect');
+            front.setAttribute('x', '0.5');
+            front.setAttribute('y', '2.5');
+            front.setAttribute('width', '7');
+            front.setAttribute('height', '7');
+            front.setAttribute('fill', 'none');
+            front.setAttribute('stroke', 'currentColor');
+            front.setAttribute('stroke-width', '1');
+            el.appendChild(front);
+        });
+        svg.dataset.icon = 'restore';
+        return svg;
+    }
+
+    function makeCloseIcon() {
+        return makeSvgIcon(function (svg, ns) {
+            const path = document.createElementNS(ns, 'path');
+            path.setAttribute('d', 'M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5');
+            path.setAttribute('stroke', 'currentColor');
+            path.setAttribute('stroke-width', '1.1');
+            svg.appendChild(path);
+        });
+    }
+
+    function updateMaximizeButton() {
+        const btn = document.getElementById('gm-tb-maximize');
+        if (!btn) return;
+        const label = titlebarMaximized ? 'Restore' : 'Maximize';
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.dataset.state = titlebarMaximized ? 'maximized' : 'normal';
+        const maxSvg = btn.querySelector('svg[data-icon="maximize"]');
+        const restoreSvg = btn.querySelector('svg[data-icon="restore"]');
+        if (maxSvg) maxSvg.style.display = titlebarMaximized ? 'none' : 'block';
+        if (restoreSvg) restoreSvg.style.display = titlebarMaximized ? 'block' : 'none';
+    }
+
+    function injectTitlebarStyles() {
+        if (!hasOverlayTitlebar) return;
+        const root = document.documentElement;
+        if (root) {
+            root.classList.add('gm-overlay-titlebar');
+            root.classList.add(titlebarMode === 'macos' ? 'gm-overlay-macos' : 'gm-overlay-windows');
+            if (onMessagesHost()) {
+                root.classList.add('gm-messages-host');
+            }
+            root.style.setProperty('--gm-zoom', String(titlebarZoom));
+        }
+        if (document.getElementById(TITLEBAR_STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = TITLEBAR_STYLE_ID;
+        style.textContent =
+            'html.gm-overlay-macos { --gm-titlebar-base-h: ' + TITLEBAR_HEIGHT_MAC + 'px; }' +
+            'html.gm-overlay-windows { --gm-titlebar-base-h: ' + TITLEBAR_HEIGHT_WIN + 'px; }' +
+            'html.gm-overlay-titlebar {' +
+            '  --gm-titlebar-h: calc(var(--gm-titlebar-base-h) / var(--gm-zoom, 1));' +
+            '  box-sizing: border-box !important;' +
+            '  padding-top: var(--gm-titlebar-h) !important;' +
+            '}' +
+            'html.gm-overlay-titlebar > body {' +
+            '  margin-top: 0 !important;' +
+            '  box-sizing: border-box !important;' +
+            '}' +
+            'html.gm-overlay-titlebar.gm-messages-host {' +
+            '  height: 100% !important;' +
+            '}' +
+            'html.gm-overlay-titlebar.gm-messages-host > body {' +
+            '  height: 100% !important;' +
+            '  max-height: 100% !important;' +
+            '}' +
+            'html.gm-overlay-titlebar mw-app, html.gm-overlay-titlebar mws-app {' +
+            '  height: 100% !important;' +
+            '  max-height: calc(100vh - var(--gm-titlebar-h)) !important;' +
+            '}' +
+            '#' + TITLEBAR_ID + ' {' +
+            '  position: fixed;' +
+            '  top: 0;' +
+            '  left: 0;' +
+            '  right: 0;' +
+            '  height: var(--gm-titlebar-h);' +
+            '  z-index: 2147483646;' +
+            '  display: flex;' +
+            '  align-items: stretch;' +
+            '  justify-content: flex-end;' +
+            '  background: var(--gm-tb-bg, #ffffff);' +
+            '  color: var(--gm-tb-fg, #1f1f1f);' +
+            '  user-select: none;' +
+            '  -webkit-user-select: none;' +
+            '  box-sizing: border-box;' +
+            '}' +
+            '#gm-titlebar-drag {' +
+            '  flex: 1 1 auto;' +
+            '  height: 100%;' +
+            '  min-width: 0;' +
+            '  cursor: default;' +
+            '}' +
+            '#gm-titlebar-controls {' +
+            '  display: flex;' +
+            '  align-items: stretch;' +
+            '  height: 100%;' +
+            '  flex-shrink: 0;' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn {' +
+            '  width: calc(46px / var(--gm-zoom, 1));' +
+            '  min-width: 0;' +
+            '  height: 100%;' +
+            '  min-height: 0;' +
+            '  margin: 0;' +
+            '  padding: 0;' +
+            '  border: none;' +
+            '  border-radius: 0;' +
+            '  outline: none;' +
+            '  background: transparent;' +
+            '  color: inherit;' +
+            '  display: inline-flex;' +
+            '  align-items: center;' +
+            '  justify-content: center;' +
+            '  cursor: default;' +
+            '  box-sizing: border-box;' +
+            '  transition: background-color .1s ease;' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn:hover {' +
+            '  background: var(--gm-tb-hover, rgba(0, 0, 0, .06));' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn:active {' +
+            '  background: var(--gm-tb-active, rgba(0, 0, 0, .12));' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn.gm-tb-close:hover {' +
+            '  background: #c42b1c !important;' +
+            '  color: #ffffff !important;' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn.gm-tb-close:active {' +
+            '  background: #b2271a !important;' +
+            '  color: #ffffff !important;' +
+            '}' +
+            '#gm-titlebar-controls button.gm-tb-btn svg {' +
+            '  width: calc(10px / var(--gm-zoom, 1));' +
+            '  height: calc(10px / var(--gm-zoom, 1));' +
+            '  display: block;' +
+            '  flex-shrink: 0;' +
+            '  pointer-events: none;' +
+            '}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function parseOpaqueColor(css) {
+        if (!css || typeof css !== 'string') return null;
+        const m = css.match(
+            /^rgba?\(\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+%?))?|\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+%?))?)\s*\)$/i
+        );
+        if (!m) return null;
+        const r = Number(m[1]);
+        const g = Number(m[2] !== undefined ? m[2] : m[5]);
+        const b = Number(m[3] !== undefined ? m[3] : m[6]);
+        const rawA = m[4] !== undefined ? m[4] : m[7];
+        let a = 1;
+        if (rawA !== undefined) {
+            a = rawA.endsWith('%') ? Number(rawA.slice(0, -1)) / 100 : Number(rawA);
+        }
+        if (isNaN(r) || isNaN(g) || isNaN(b) || isNaN(a) || a < 0.9) return null;
+        const cr = Math.max(0, Math.min(255, Math.round(r)));
+        const cg = Math.max(0, Math.min(255, Math.round(g)));
+        const cb = Math.max(0, Math.min(255, Math.round(b)));
+        return { r: cr, g: cg, b: cb, css: 'rgb(' + cr + ', ' + cg + ', ' + cb + ')' };
+    }
+
+    function isColorDark(c) {
+        return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255 < 0.5;
+    }
+
+    function hasDarkHint(el) {
+        if (!el) return false;
+        if (el.classList && (el.classList.contains('dark-mode') || el.classList.contains('dark'))) {
+            return true;
+        }
+        const theme = el.getAttribute && (el.getAttribute('theme') || el.getAttribute('data-theme'));
+        return theme ? /^dark$/i.test(theme.trim()) : false;
+    }
+
+    function hasLightHint(el) {
+        if (!el) return false;
+        if (el.classList && el.classList.contains('light-mode')) {
+            return true;
+        }
+        const theme = el.getAttribute && (el.getAttribute('theme') || el.getAttribute('data-theme'));
+        return theme ? /^light$/i.test(theme.trim()) : false;
+    }
+
+    function detectDarkThemeHint() {
+        if (hasDarkHint(document.body) || hasDarkHint(document.documentElement)) return true;
+        if (hasLightHint(document.body) || hasLightHint(document.documentElement)) return false;
+        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
+
+    function sampleOpaqueAt(x, y) {
+        if (typeof document.elementsFromPoint !== 'function' || !window.getComputedStyle) {
+            return null;
+        }
+        let stack;
+        try {
+            stack = document.elementsFromPoint(x, y);
+        } catch (_) {
+            return null;
+        }
+        if (!stack) return null;
+        const skipTags = {
+            BUTTON: true, A: true, IMG: true, SVG: true, PATH: true,
+            INPUT: true, TEXTAREA: true, CANVAS: true, VIDEO: true, IFRAME: true,
+        };
+        for (let i = 0; i < stack.length; i++) {
+            const el = stack[i];
+            if (!el || el.nodeType !== 1) continue;
+            if (el.id === TITLEBAR_ID || el.id === TAKEOVER_MODAL_ID || el.id === GEAR_ID) continue;
+            if (el.closest && el.closest('#' + TITLEBAR_ID + ', #' + TAKEOVER_MODAL_ID + ', #' + GEAR_ID + ', .cdk-overlay-container')) {
+                continue;
+            }
+            if (skipTags[el.tagName]) continue;
+            const role = el.getAttribute && el.getAttribute('role');
+            if (role === 'button' || role === 'alert' || role === 'status') continue;
+            if (el !== document.body && el !== document.documentElement) {
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!r || r.width < 120 || r.height < 36) continue;
+            }
+            const parsed = parseOpaqueColor(window.getComputedStyle(el).backgroundColor);
+            if (parsed) return parsed;
+        }
+        return null;
+    }
+
+    function sampleBaseBackground() {
+        if (window.getComputedStyle) {
+            const candidates = [
+                document.querySelector('mw-app'),
+                document.querySelector('mws-app'),
+                document.body,
+                document.documentElement,
+            ];
+            for (let i = 0; i < candidates.length; i++) {
+                const el = candidates[i];
+                if (!el) continue;
+                const parsed = parseOpaqueColor(window.getComputedStyle(el).backgroundColor);
+                if (parsed) return parsed;
+            }
+        }
+        return detectDarkThemeHint() ? DARK_FALLBACK_COLOR : LIGHT_FALLBACK_COLOR;
+    }
+
+    function syncTitlebarTheme() {
+        if (!hasOverlayTitlebar) return;
+        const bar = document.getElementById(TITLEBAR_ID);
+        if (!bar) return;
+
+        const winW = window.innerWidth || 800;
+        const barH = (titlebarMode === 'macos' ? TITLEBAR_HEIGHT_MAC : TITLEBAR_HEIGHT_WIN) / (titlebarZoom || 1);
+        const sampleY = Math.round(barH + 6);
+        let bgCss = null;
+        let dark = false;
+
+        if (onMessagesHost() && typeof document.elementsFromPoint === 'function' && winW >= 500) {
+            const sidebar = document.querySelector('mw-main-nav, mws-conversations-list');
+            const rect = sidebar && sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
+            if (rect && rect.left <= 8 && rect.right >= 160 && rect.right <= winW - 160 && rect.top <= sampleY + 40) {
+                const splitX = Math.round(rect.right);
+                const leftColor = sampleOpaqueAt(Math.max(8, Math.min(splitX - 8, 24)), sampleY);
+                const rightColor = sampleOpaqueAt(Math.min(winW - 8, splitX + 24), sampleY);
+                if (leftColor && rightColor && leftColor.css !== rightColor.css && isColorDark(leftColor) === isColorDark(rightColor)) {
+                    bgCss = 'linear-gradient(to right, ' + leftColor.css + ' 0, ' + leftColor.css + ' ' + splitX + 'px, ' +
+                        rightColor.css + ' ' + splitX + 'px, ' + rightColor.css + ' 100%)';
+                    dark = isColorDark(rightColor);
+                }
+            }
+        }
+
+        if (!bgCss) {
+            const bg = sampleOpaqueAt(Math.max(16, Math.floor(winW / 2)), sampleY) || sampleBaseBackground();
+            bgCss = bg.css;
+            dark = isColorDark(bg);
+        }
+
+        bar.style.setProperty('--gm-tb-bg', bgCss);
+        bar.style.setProperty('--gm-tb-fg', dark ? '#e3e3e3' : '#1f1f1f');
+        bar.style.setProperty('--gm-tb-hover', dark ? 'rgba(255, 255, 255, .08)' : 'rgba(0, 0, 0, .06)');
+        bar.style.setProperty('--gm-tb-active', dark ? 'rgba(255, 255, 255, .14)' : 'rgba(0, 0, 0, .12)');
+        bar.setAttribute('data-theme', dark ? 'dark' : 'light');
+    }
+
+    function scheduleTitlebarThemeSync() {
+        if (!hasOverlayTitlebar || titlebarThemeTimer) return;
+        titlebarThemeTimer = setTimeout(function () {
+            titlebarThemeTimer = null;
+            syncTitlebarTheme();
+        }, 80);
+    }
+
+    function scheduleTitlebarThemeResize() {
+        if (!hasOverlayTitlebar || titlebarResizeRaf) return;
+        const schedule = typeof window.requestAnimationFrame === 'function'
+            ? window.requestAnimationFrame.bind(window)
+            : function (cb) { return setTimeout(cb, 16); };
+        titlebarResizeRaf = schedule(function () {
+            titlebarResizeRaf = null;
+            syncTitlebarTheme();
+        });
+    }
+
+    function ensureTitlebar() {
+        if (!hasOverlayTitlebar || !document.body) return;
+        const existing = document.getElementById(TITLEBAR_ID);
+        if (existing && existing.isConnected) return;
+        if (existing) existing.remove();
+
+        const bar = document.createElement('div');
+        bar.id = TITLEBAR_ID;
+        bar.setAttribute('data-os', titlebarMode);
+
+        const drag = document.createElement('div');
+        drag.id = 'gm-titlebar-drag';
+        drag.setAttribute('data-tauri-drag-region', 'deep');
+        bar.appendChild(drag);
+
+        if (titlebarMode === 'windows') {
+            const controls = document.createElement('div');
+            controls.id = 'gm-titlebar-controls';
+            controls.setAttribute('data-tauri-drag-region', 'false');
+
+            const minBtn = makeTitlebarButton(
+                'gm-tb-minimize',
+                'gm-tb-btn',
+                'Minimize',
+                makeMinimizeIcon,
+                function () { send('plugin:window|minimize'); }
+            );
+            const maxBtn = makeTitlebarButton(
+                'gm-tb-maximize',
+                'gm-tb-btn',
+                'Maximize',
+                null,
+                function () {
+                    invoke('plugin:window|toggle_maximize')
+                        .then(function () { return invoke('plugin:window|is_maximized'); })
+                        .then(function (max) {
+                            if (typeof max === 'boolean') syncWindowChrome({ maximized: max });
+                        })
+                        .catch(function () {});
+                }
+            );
+            maxBtn.appendChild(makeMaximizeIcon());
+            maxBtn.appendChild(makeRestoreIcon());
+            const closeBtn = makeTitlebarButton(
+                'gm-tb-close',
+                'gm-tb-btn gm-tb-close',
+                'Close',
+                makeCloseIcon,
+                function () { send('plugin:window|close'); }
+            );
+
+            controls.appendChild(minBtn);
+            controls.appendChild(maxBtn);
+            controls.appendChild(closeBtn);
+            bar.appendChild(controls);
+        }
+
+        document.body.appendChild(bar);
+        updateMaximizeButton();
+        syncTitlebarTheme();
+    }
+
+    function syncWindowChrome(state) {
+        if (!state || typeof state !== 'object') return;
+        let zoomChanged = false;
+        if (typeof state.zoom === 'number' && isFinite(state.zoom) && state.zoom > 0) {
+            zoomChanged = state.zoom !== titlebarZoom;
+            titlebarZoom = state.zoom;
+            if (document.documentElement) {
+                document.documentElement.style.setProperty('--gm-zoom', String(titlebarZoom));
+            }
+        }
+        if (typeof state.maximized === 'boolean') {
+            titlebarMaximized = state.maximized;
+            updateMaximizeButton();
+        }
+        if (zoomChanged && hasOverlayTitlebar) {
+            syncTitlebarTheme();
+        }
     }
 
     function preventGhostDrag(e) {
@@ -1973,7 +2425,7 @@
         if (!findUseHereButton()) return;
 
         const overlay = styledElement('div',
-            'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);' +
+            'position:fixed;top:var(--gm-titlebar-h, 0px);left:0;right:0;bottom:0;z-index:2147483647;background:rgba(0,0,0,.55);' +
             'display:flex;align-items:center;justify-content:center;font-family:inherit;');
         overlay.id = TAKEOVER_MODAL_ID;
 
@@ -2296,15 +2748,51 @@
 
     function onBodyMutation() {
         placeGear();
+        if (hasOverlayTitlebar) {
+            ensureTitlebar();
+            scheduleTitlebarThemeSync();
+        }
         scheduleSessionCheck();
     }
 
     function onReady() {
         injectDesktopStyles();
+        injectTitlebarStyles();
+        ensureTitlebar();
         observeTitle();
         placeGear();
         checkSessionState();
         bodyObserver.observe(document.body, { childList: true, subtree: true });
+        if (hasOverlayTitlebar) {
+            if (!titlebarAttrObserver) {
+                titlebarAttrObserver = new MutationObserver(scheduleTitlebarThemeSync);
+                const opts = { attributes: true, attributeFilter: ['class', 'style', 'theme', 'data-theme'] };
+                if (document.documentElement) titlebarAttrObserver.observe(document.documentElement, opts);
+                if (document.body) titlebarAttrObserver.observe(document.body, opts);
+            }
+            if (!titlebarMediaBound && window.matchMedia) {
+                const mq = window.matchMedia('(prefers-color-scheme: dark)');
+                if (mq) {
+                    if (typeof mq.addEventListener === 'function') {
+                        mq.addEventListener('change', scheduleTitlebarThemeSync);
+                    } else if (typeof mq.addListener === 'function') {
+                        mq.addListener(scheduleTitlebarThemeSync);
+                    }
+                    titlebarMediaBound = true;
+                }
+            }
+            window.addEventListener('load', scheduleTitlebarThemeSync);
+            window.addEventListener('resize', scheduleTitlebarThemeResize);
+            setTimeout(syncTitlebarTheme, 300);
+            setTimeout(syncTitlebarTheme, 1200);
+            if (titlebarMode === 'windows') {
+                invoke('plugin:window|is_maximized')
+                    .then(function (max) {
+                        if (typeof max === 'boolean') syncWindowChrome({ maximized: max });
+                    })
+                    .catch(function () {});
+            }
+        }
     }
 
     // =====================================================================
@@ -2403,6 +2891,23 @@
     ];
 
     const isMac = /Mac|iPod|iPhone|iPad/.test(navigator.platform || '');
+    const isWin = /^Win/i.test(navigator.platform || '');
+    const TITLEBAR_ID = 'gm-titlebar';
+    const TITLEBAR_STYLE_ID = 'gm-titlebar-styles';
+    const TITLEBAR_HEIGHT_MAC = 28;
+    const TITLEBAR_HEIGHT_WIN = 32;
+    const DARK_FALLBACK_COLOR = { r: 19, g: 19, b: 20, css: 'rgb(19, 19, 20)' };
+    const LIGHT_FALLBACK_COLOR = { r: 255, g: 255, b: 255, css: 'rgb(255, 255, 255)' };
+    const titlebarMode = typeof window.__GM_TITLEBAR_MODE === 'string'
+        ? window.__GM_TITLEBAR_MODE
+        : (isMac ? 'macos' : isWin ? 'windows' : 'none');
+    const hasOverlayTitlebar = titlebarMode === 'macos' || titlebarMode === 'windows';
+    let titlebarZoom = 1;
+    let titlebarMaximized = false;
+    let titlebarThemeTimer = null;
+    let titlebarResizeRaf = null;
+    let titlebarAttrObserver = null;
+    let titlebarMediaBound = false;
     const origOpen = window.open;
     const origRAF = window.requestAnimationFrame;
     const origCAF = window.cancelAnimationFrame;
@@ -2478,6 +2983,8 @@
     window.__gmPopoverAction = handlePopoverAction;
     window.__GM_SHOW_TAKEOVER_PROMPT = showTakeoverPrompt;
     window.__gmHeartbeat = heartbeat;
+    window.__gmSyncTitlebarTheme = syncTitlebarTheme;
+    window.__gmSyncWindowChrome = syncWindowChrome;
 
     // Browser API overrides.
     window.open = routedWindowOpen;

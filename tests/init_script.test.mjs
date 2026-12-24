@@ -37,10 +37,13 @@ const PAGE = `<!DOCTYPE html><html><head><title>Messages</title></head><body>
 //   webNotification  a window.Notification class present before the script runs
 //   nativeEnter    the app can press a real Return key (as on macOS)
 //   html           custom HTML document instead of the default paired page
+//   url            page URL (default messages.google.com/web/conversations)
+//   titlebarMode   value assigned to window.__GM_TITLEBAR_MODE before load
+//   darkMedia      mock prefers-color-scheme: dark matchMedia result
 //   loadingSignedOutMs  custom fallback threshold (ms) for unpaired loading
 function loadPage(options = {}) {
     const dom = new JSDOM(options.html || PAGE, {
-        url: 'https://messages.google.com/web/conversations',
+        url: options.url || 'https://messages.google.com/web/conversations',
         runScripts: 'outside-only',
         pretendToBeVisual: true,
     });
@@ -66,6 +69,17 @@ function loadPage(options = {}) {
     if (options.webNotification) window.Notification = options.webNotification;
     // jsdom has no service workers; the script only needs the prototype to patch.
     window.ServiceWorkerRegistration = function ServiceWorkerRegistration() {};
+    if (options.titlebarMode !== undefined) {
+        window.__GM_TITLEBAR_MODE = options.titlebarMode;
+    }
+    if (options.darkMedia !== undefined) {
+        const listeners = [];
+        window.matchMedia = () => ({
+            matches: !!options.darkMedia,
+            addEventListener(type, fn) { if (type === 'change') listeners.push(fn); },
+            removeEventListener() {},
+        });
+    }
     if (options.loadingSignedOutMs !== undefined) {
         window.__GM_LOADING_SIGNED_OUT_MS = options.loadingSignedOutMs;
     }
@@ -1723,3 +1737,167 @@ test('pairing wording inside script or style tags does not trigger signed-out ea
     t.after(page.close);
     assert.deepEqual(last(page, 'set_connection_state'), { state: 'loading' });
 });
+
+// --- Overlay titlebar ---
+
+test('macOS overlay mode adds a drag strip without Windows caption buttons', (t) => {
+    const page = loadPage({ platform: 'MacIntel', titlebarMode: 'macos' });
+    t.after(page.close);
+    const { document } = page;
+    const root = document.documentElement;
+    assert.ok(root.classList.contains('gm-overlay-titlebar'));
+    assert.ok(root.classList.contains('gm-overlay-macos'));
+    assert.ok(root.classList.contains('gm-messages-host'));
+
+    const bar = document.getElementById('gm-titlebar');
+    assert.ok(bar, 'titlebar exists');
+    assert.equal(bar.getAttribute('data-os'), 'macos');
+    assert.equal(document.getElementById('gm-titlebar-drag').getAttribute('data-tauri-drag-region'), 'deep');
+    assert.equal(document.getElementById('gm-titlebar-controls'), null);
+    assert.equal(document.getElementById('gm-tb-minimize'), null);
+    assert.equal(document.getElementById('gm-tb-maximize'), null);
+    assert.equal(document.getElementById('gm-tb-close'), null);
+});
+
+test('Windows overlay mode adds drag strip and caption buttons that invoke window commands', (t) => {
+    const page = loadPage({ platform: 'Win32', titlebarMode: 'windows' });
+    t.after(page.close);
+    const { document, window } = page;
+    const root = document.documentElement;
+    assert.ok(root.classList.contains('gm-overlay-titlebar'));
+    assert.ok(root.classList.contains('gm-overlay-windows'));
+
+    const controls = document.getElementById('gm-titlebar-controls');
+    assert.ok(controls, 'controls container exists');
+    assert.equal(controls.getAttribute('data-tauri-drag-region'), 'false');
+
+    const minBtn = document.getElementById('gm-tb-minimize');
+    const maxBtn = document.getElementById('gm-tb-maximize');
+    const closeBtn = document.getElementById('gm-tb-close');
+    for (const btn of [minBtn, maxBtn, closeBtn]) {
+        assert.ok(btn);
+        assert.equal(btn.getAttribute('data-tauri-drag-region'), 'false');
+        assert.equal(btn.textContent, '', 'icon-only buttons carry no text');
+    }
+
+    click(window, minBtn);
+    click(window, maxBtn);
+    click(window, closeBtn);
+    assert.equal(count(page, 'plugin:window|minimize'), 1);
+    assert.equal(count(page, 'plugin:window|toggle_maximize'), 1);
+    assert.equal(count(page, 'plugin:window|close'), 1);
+});
+
+test('Linux keeps native window chrome without injecting the overlay titlebar', (t) => {
+    const page = loadPage({ platform: 'Linux x86_64' });
+    t.after(page.close);
+    const { document } = page;
+    assert.equal(document.getElementById('gm-titlebar'), null);
+    assert.equal(document.documentElement.classList.contains('gm-overlay-titlebar'), false);
+    assert.equal(document.getElementById('gm-titlebar-styles'), null);
+
+    const explicitNone = loadPage({ platform: 'MacIntel', titlebarMode: 'none' });
+    t.after(explicitNone.close);
+    assert.equal(explicitNone.document.getElementById('gm-titlebar'), null);
+    assert.equal(explicitNone.document.documentElement.classList.contains('gm-overlay-titlebar'), false);
+});
+
+test('syncWindowChrome toggles Maximize/Restore button state and updates --gm-zoom', (t) => {
+    const page = loadPage({ platform: 'Win32', titlebarMode: 'windows' });
+    t.after(page.close);
+    const { document, window } = page;
+    const maxBtn = document.getElementById('gm-tb-maximize');
+    const maxSvg = maxBtn.querySelector('svg[data-icon="maximize"]');
+    const restoreSvg = maxBtn.querySelector('svg[data-icon="restore"]');
+
+    window.__gmSyncWindowChrome({ maximized: true, zoom: 1.5 });
+    assert.equal(maxBtn.getAttribute('aria-label'), 'Restore');
+    assert.equal(maxBtn.dataset.state, 'maximized');
+    assert.equal(maxSvg.style.display, 'none');
+    assert.equal(restoreSvg.style.display, 'block');
+    assert.equal(document.documentElement.style.getPropertyValue('--gm-zoom'), '1.5');
+
+    window.__gmSyncWindowChrome({ maximized: false, zoom: 1 });
+    assert.equal(maxBtn.getAttribute('aria-label'), 'Maximize');
+    assert.equal(maxBtn.dataset.state, 'normal');
+    assert.equal(maxSvg.style.display, 'block');
+    assert.equal(restoreSvg.style.display, 'none');
+    assert.equal(document.documentElement.style.getPropertyValue('--gm-zoom'), '1');
+});
+
+test('titlebar theme matches opaque light and dark backgrounds and reacts to body mutations', async (t) => {
+    const page = loadPage({ platform: 'MacIntel', titlebarMode: 'macos' });
+    t.after(page.close);
+    const { document, window } = page;
+    const bar = document.getElementById('gm-titlebar');
+
+    document.body.style.backgroundColor = 'rgb(248, 250, 253)';
+    window.__gmSyncTitlebarTheme();
+    assert.equal(bar.style.getPropertyValue('--gm-tb-bg'), 'rgb(248, 250, 253)');
+    assert.equal(bar.getAttribute('data-theme'), 'light');
+    assert.equal(bar.style.getPropertyValue('--gm-tb-fg'), '#1f1f1f');
+
+    document.body.style.backgroundColor = 'rgb(19, 19, 20)';
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(bar.style.getPropertyValue('--gm-tb-bg'), 'rgb(19, 19, 20)');
+    assert.equal(bar.getAttribute('data-theme'), 'dark');
+    assert.equal(bar.style.getPropertyValue('--gm-tb-fg'), '#e3e3e3');
+
+    // Transparent backgrounds fall back to dark-mode class, then prefers-color-scheme.
+    document.body.style.backgroundColor = 'transparent';
+    document.body.classList.add('dark-mode');
+    window.__gmSyncTitlebarTheme();
+    assert.equal(bar.style.getPropertyValue('--gm-tb-bg'), 'rgb(19, 19, 20)');
+    assert.equal(bar.getAttribute('data-theme'), 'dark');
+
+    const darkMediaPage = loadPage({ platform: 'MacIntel', titlebarMode: 'macos', darkMedia: true });
+    t.after(darkMediaPage.close);
+    const darkBar = darkMediaPage.document.getElementById('gm-titlebar');
+    assert.equal(darkBar.style.getPropertyValue('--gm-tb-bg'), 'rgb(19, 19, 20)');
+    assert.equal(darkBar.getAttribute('data-theme'), 'dark');
+});
+
+test('titlebar uses a split gradient when two-pane sidebar and main pane share theme polarity', (t) => {
+    const html = '<!DOCTYPE html><html><head><title>Messages</title></head><body>' +
+        '<mw-main-nav id="nav" style="background-color: rgb(240, 244, 249);"></mw-main-nav>' +
+        '<main id="pane" style="background-color: rgb(255, 255, 255);"></main>' +
+        '</body></html>';
+    const page = loadPage({ platform: 'MacIntel', titlebarMode: 'macos', html });
+    t.after(page.close);
+    const { document, window } = page;
+    Object.defineProperty(window, 'innerWidth', { value: 1100, configurable: true });
+    const nav = document.getElementById('nav');
+    const pane = document.getElementById('pane');
+    nav.getBoundingClientRect = () => ({ left: 0, right: 320, top: 28, bottom: 780, width: 320, height: 752 });
+    pane.getBoundingClientRect = () => ({ left: 320, right: 1100, top: 28, bottom: 780, width: 780, height: 752 });
+    document.elementsFromPoint = (x) => (x < 320 ? [nav, document.body] : [pane, document.body]);
+
+    window.__gmSyncTitlebarTheme();
+    const bar = document.getElementById('gm-titlebar');
+    assert.equal(
+        bar.style.getPropertyValue('--gm-tb-bg'),
+        'linear-gradient(to right, rgb(240, 244, 249) 0, rgb(240, 244, 249) 320px, rgb(255, 255, 255) 320px, rgb(255, 255, 255) 100%)'
+    );
+    assert.equal(bar.getAttribute('data-theme'), 'light');
+});
+
+test('titlebar works on accounts.google.com without gm-messages-host and re-attaches if removed', async (t) => {
+    const page = loadPage({
+        platform: 'Windows',
+        titlebarMode: 'windows',
+        url: 'https://accounts.google.com/signin',
+        html: '<!DOCTYPE html><html><head><title>Sign in</title></head><body><main>Sign in</main></body></html>',
+    });
+    t.after(page.close);
+    const { document } = page;
+    assert.ok(document.documentElement.classList.contains('gm-overlay-titlebar'));
+    assert.equal(document.documentElement.classList.contains('gm-messages-host'), false);
+    assert.ok(document.getElementById('gm-titlebar'));
+
+    document.getElementById('gm-titlebar').remove();
+    const extra = document.createElement('div');
+    document.body.appendChild(extra);
+    await waitFor(() => !!document.getElementById('gm-titlebar'));
+    assert.ok(document.getElementById('gm-titlebar'));
+});
+
