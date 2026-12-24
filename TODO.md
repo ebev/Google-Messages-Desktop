@@ -1,5 +1,43 @@
 # TODO
 
+## Unreleased — Tauri 2.13+ & Rust edition 2024 upgrades
+
+Deferred from the 2026-12-24 dependency refresh (Node 26,
+`actions/upload-artifact@v7`, `jsdom` 31.3.0, non-Tauri `Cargo.lock` updates,
+and Visual Studio 2026 Build Tools).
+
+- [ ] **Upgrade Tauri core & Linux `webkit2gtk` together:** bump `tauri`
+  (`2.12.7` → `2.13.1`+) and `tauri-build` (`2.7.6` → `2.8.1`+) along with
+  `wry` (`0.57.4` → `0.58.2`+) and `tao` (`0.37.3` → `0.38.0`+). Because
+  `tauri 2.13` / `wry 0.58` switched from `webkit2gtk 2.x` to `webkit2gtk ^3`,
+  relax `webkit2gtk = "=2.0.2"` in `src-tauri/Cargo.toml` to `"3"` (verifying
+  the `v2_38` feature and Linux WebRTC/permission-grant code in
+  `src-tauri/src/lib.rs`).
+- [ ] **Upgrade `@tauri-apps/cli` & re-audit NSIS template:** bump
+  `@tauri-apps/cli` (`2.11.2` → `2.13.1`+) in `package.json` /
+  `package-lock.json`. Before bumping, diff
+  `src-tauri/windows/nsis/installer.nsi` against the target Tauri version's
+  upstream `crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi`
+  (+204 / −448 lines between `v2.11.2` and `v2.13.1`), reapply the guarded
+  in-place upgrade patch, update the version pin check in
+  `tests/release.test.mjs`, and validate in-place upgrade + downgrade block
+  on Windows.
+- [ ] **Keep Windows crates aligned with Tauri/Wry:** verify `webview2-com`
+  (`0.39`) and `windows` (`0.62`) still match what the target `tauri`/`wry`
+  release depends on so COM types unify without duplicate compilation
+  (`windows 0.101+` on crates.io cannot be bumped independently while
+  `wry`/`webview2-com` stay on `0.62`).
+- [ ] **Migrate Rust crate to Edition 2024 (`src-tauri/Cargo.toml`):** update
+  `edition = "2021"` → `"2024"` and fix edition-breaking constructs across
+  all OS `#[cfg]` targets (including `extern "C"` → `unsafe extern "C"`
+  blocks in `src-tauri/src/lib.rs` on Unix and Windows), then verify
+  `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets` on
+  macOS, Linux, and Windows CI legs.
+- [ ] **Track Tauri 3.0 (future major):** currently in alpha
+  (`v3.0.0-alpha.7`, no stable release date announced; introduces pluggable
+  runtimes `tauri-runtime-wry` / optional `tauri-runtime-cef` and Rust 1.95+
+  MSRV). Re-evaluate once Tauri 3 reaches RC/stable.
+
 ## Unreleased — Windows installer in-place upgrade
 
 - [x] **Newer NSIS installers replace the existing app without first

@@ -67,7 +67,7 @@ if ($vcX64 -and $vcArm64) {
   Info "Installing Visual Studio C++ Build Tools (Desktop development with C++, x64 + ARM64)…"
   # --force so winget runs the installer even if the base package is already
   # present; --add modifies that install to include both toolsets.
-  winget install -e --id Microsoft.VisualStudio.2022.BuildTools --force `
+  winget install -e --id Microsoft.VisualStudio.BuildTools --force `
     --accept-source-agreements --accept-package-agreements `
     --override '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --includeRecommended'
 }

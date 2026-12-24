@@ -72,7 +72,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       # The tag (minus a single leading 'v') must exactly match the full
       # Cargo.toml version, including any prerelease suffix (e.g. v2.0.1-dev.1
@@ -395,7 +395,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - name: Build and upload latest.json
         shell: bash
         env:
