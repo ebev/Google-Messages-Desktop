@@ -3561,14 +3561,21 @@ fn get_popover_state(app: tauri::AppHandle) -> PopoverState {
 
 // The popover actions the page carries out (see handlePopoverAction in
 // init_script.js), as opposed to the ones Rust handles itself.
-const POPOVER_PAGE_ACTIONS: [&str; 5] = ["reply", "read", "mark_read", "mark_all_read", "use_here"];
+const POPOVER_PAGE_ACTIONS: [&str; 6] = [
+    "reply",
+    "read",
+    "open",
+    "mark_read",
+    "mark_all_read",
+    "use_here",
+];
 
 // Longest detail of an action's outcome passed on to the popover.
 const MAX_ACTION_DETAIL_CHARS: usize = 200;
 
 // The script that hands a popover action to the page, or None for an action
-// the page does not handle. "mark_read" acts on the row identified by href
-// (when present) or title; "mark_all_read" and "use_here" have no
+// the page does not handle. "open" and "mark_read" act on the row identified
+// by href (when present) or title; "mark_all_read" and "use_here" have no
 // conversation, so their title is empty.
 fn popover_page_action_script(
     title: &str,
@@ -5369,14 +5376,20 @@ mod tests {
 
     #[test]
     fn popover_page_actions_are_exactly_the_ones_the_page_handles() {
-        for action in ["reply", "read", "mark_read", "mark_all_read", "use_here"] {
+        for action in [
+            "reply",
+            "read",
+            "open",
+            "mark_read",
+            "mark_all_read",
+            "use_here",
+        ] {
             assert!(
                 popover_page_action_script("x", action, "", None).is_some(),
                 "{action}"
             );
         }
         for action in [
-            "open",
             "show",
             "settings",
             "quit",
@@ -5458,6 +5471,18 @@ mod tests {
             popover_page_action_script("Alice", "mark_read", "", Some("javascript:alert(1)"))
                 .as_deref(),
             Some("window.__gmPopoverAction && window.__gmPopoverAction(\"Alice\", \"mark_read\", \"\");")
+        );
+        // "open" routes through the same href-aware 4-arg / 3-arg contract.
+        assert_eq!(
+            popover_page_action_script("Alice", "open", "", Some("/web/conversations/42"))
+                .as_deref(),
+            Some("window.__gmPopoverAction && window.__gmPopoverAction(\"Alice\", \"open\", \"\", \"/web/conversations/42\");")
+        );
+        assert_eq!(
+            popover_page_action_script("Alice", "open", "", None).as_deref(),
+            Some(
+                "window.__gmPopoverAction && window.__gmPopoverAction(\"Alice\", \"open\", \"\");"
+            )
         );
     }
 

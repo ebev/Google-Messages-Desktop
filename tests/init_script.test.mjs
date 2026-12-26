@@ -876,6 +876,34 @@ test('opening a conversation from the popover selects it in the page', async (t)
     assert.deepEqual(last(page, 'popover_action_done'), { title: 'Alice', action: 'open', ok: true });
 });
 
+test('opening one of two identically named conversations by href selects the matching row', async (t) => {
+    const html = '<!DOCTYPE html><html><head><title>Messages</title></head><body>' +
+        '<mws-conversations-list>' +
+        '<mws-conversation-list-item id="sam1" data-e2e-is-unread="false">' +
+        '<a href="/web/conversations/1"><span data-e2e-conversation-name>Sam</span></a>' +
+        '</mws-conversation-list-item>' +
+        '<mws-conversation-list-item id="sam2" data-e2e-is-unread="false">' +
+        '<a href="/web/conversations/2"><span data-e2e-conversation-name>Sam</span></a>' +
+        '</mws-conversation-list-item>' +
+        '</mws-conversations-list></body></html>';
+    const page = loadPage({ html });
+    t.after(page.close);
+    for (const a of page.document.querySelectorAll('a')) {
+        a.addEventListener('click', (e) => e.preventDefault());
+    }
+    addConversationUi(page);
+    const opened = await page.window.__gmPopoverAction('Sam', 'open', '', '/web/conversations/2');
+    assert.equal(opened, true);
+    assert.equal(page.document.getElementById('sam1').classList.contains('selected'), false);
+    assert.ok(page.document.getElementById('sam2').classList.contains('selected'));
+    assert.deepEqual(last(page, 'popover_action_done'), {
+        title: 'Sam',
+        action: 'open',
+        ok: true,
+        href: '/web/conversations/2',
+    });
+});
+
 test('a popover action for an unknown conversation reports failure', async (t) => {
     const page = loadPage();
     t.after(page.close);

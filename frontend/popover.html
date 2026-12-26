@@ -834,6 +834,42 @@
         return null;
       }
 
+      function findConversationByKey(key) {
+        for (let i = 0; i < conversations.length; i++) {
+          if (conversationKey(conversations[i]) === key) return conversations[i];
+        }
+        return null;
+      }
+
+      function isInsideInteractiveRowControl(target) {
+        return !!(target && target.closest && target.closest('.reply, button, input, textarea, a'));
+      }
+
+      // Use screen coordinates when available so bottom-anchored window resizing
+      // or list reflow after click #1 does not break click #2 matching.
+      function pointerPos(e) {
+        if (e.screenX || e.screenY) {
+          return { x: e.screenX || 0, y: e.screenY || 0, screen: true };
+        }
+        return { x: e.clientX || 0, y: e.clientY || 0, screen: false };
+      }
+
+      function samePointerPos(a, b, maxDist) {
+        return !!a && !!b && a.screen === b.screen && Math.hypot(b.x - a.x, b.y - a.y) <= maxDist;
+      }
+
+      function openConversationCard(conv) {
+        if (!conv) return;
+        const key = conversationKey(conv);
+        const now = Date.now();
+        lastRowClick = null;
+        if (key === lastOpenKey && now - lastOpenAt <= OPEN_DEDUPE_MS) return;
+        lastOpenKey = key;
+        lastOpenAt = now;
+        selectedKey = key;
+        runActionFor(conv, 'open', '');
+      }
+
       function select(conv) {
         saveDraft();
         selectedKey = conversationKey(conv);
@@ -843,6 +879,7 @@
 
       function moveSelection(step) {
         if (!conversations.length) return;
+        lastRowClick = null;
         let i = conversations.indexOf(selectedConversation());
         i = Math.max(0, Math.min(conversations.length - 1, i + step));
         select(conversations[i]);
@@ -949,6 +986,7 @@
         conversations.forEach(function (conv) {
           const selected = conversationKey(conv) === selectedKey;
           const card = element('div', 'conv' + (selected ? ' selected' : '') + (conv.unread ? ' unread' : ''));
+          card.dataset.key = conversationKey(conv);
           card.title = 'Double-click to open in Messages';
           card.appendChild(buildAvatar(conv));
           const body = element('div', 'conv-body');
@@ -961,13 +999,21 @@
           body.appendChild(element('div', 'snippet', conv.snippet));
           if (selected) {
             body.appendChild(buildReplyPanel(conv));
-          } else {
-            card.addEventListener('click', function () { select(conv); });
           }
           card.appendChild(body);
-          card.addEventListener('dblclick', function () {
-            selectedKey = conversationKey(conv);
-            runAction('open', '');
+          card.addEventListener('click', function (e) {
+            if (isInsideInteractiveRowControl(e.target)) {
+              lastRowClick = null;
+              return;
+            }
+            if (e.detail >= 1 && (typeof e.button !== 'number' || e.button === 0)) {
+              lastRowClick = { conv: conv, key: conversationKey(conv), ts: Date.now(), pos: pointerPos(e) };
+            }
+            if (!selected) select(conv);
+          });
+          card.addEventListener('dblclick', function (e) {
+            if (isInsideInteractiveRowControl(e.target)) return;
+            openConversationCard(conv);
           });
           els.list.appendChild(card);
         });
@@ -1137,6 +1183,7 @@
       }
 
       function handleKeydown(e) {
+        lastRowClick = null;
         if (e.key === 'Escape') {
           e.preventDefault();
           if (pauseMenuOpen) {
@@ -1183,6 +1230,9 @@
 
       window.__gmPopoverShown = function () {
         pauseMenuOpen = false;
+        lastRowClick = null;
+        lastOpenKey = null;
+        lastOpenAt = 0;
         if (!pending && !movingHere && !markingAll) setStatus('', '');
         refresh().then(focusReply);
       };
@@ -1255,6 +1305,25 @@
         [['openApp', 'show'], ['openWindowStatus', 'show'], ['settingsBtn', 'settings'], ['quitBtn', 'quit']].forEach(function (pair) {
           document.getElementById(pair[0]).addEventListener('click', function () { footerAction(pair[1]); });
         });
+        document.addEventListener('click', function (e) {
+          if (!lastRowClick) return;
+          if (e.detail < 1 || (typeof e.button === 'number' && e.button !== 0)) {
+            lastRowClick = null;
+            return;
+          }
+          const age = Date.now() - lastRowClick.ts;
+          const pos = pointerPos(e);
+          const isDbl =
+            (e.detail >= 2 && age <= DBLCLICK_OS_MS && samePointerPos(lastRowClick.pos, pos, DBLCLICK_OS_PX)) ||
+            (e.detail === 1 && age <= DBLCLICK_FALLBACK_MS && samePointerPos(lastRowClick.pos, pos, DBLCLICK_FALLBACK_PX));
+          if (!isDbl) {
+            lastRowClick = null;
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          openConversationCard(findConversationByKey(lastRowClick.key) || lastRowClick.conv);
+        }, true);
         document.addEventListener('keydown', handleKeydown);
         document.addEventListener('contextmenu', function (e) {
           if (e.target !== els.input) e.preventDefault();
@@ -1274,6 +1343,11 @@
       // Mark all read: the page's MARK_ALL_READ_BUDGET_MS (20 s), plus the
       // last conversation's and the way back's own timeouts.
       const MARK_ALL_TIMEOUT_MS = 30000;
+      const DBLCLICK_OS_MS = 700;
+      const DBLCLICK_OS_PX = 16;
+      const DBLCLICK_FALLBACK_MS = 350;
+      const DBLCLICK_FALLBACK_PX = 8;
+      const OPEN_DEDUPE_MS = 300;
       // What the status bar says for each connection state the page reports.
       const CONNECTION_LABELS = {
         connected: 'Connected',
@@ -1323,6 +1397,11 @@
       // Unix-epoch seconds until which message notifications are paused, or null.
       let notificationsPausedUntil = null;
       let pauseMenuOpen = false;
+      // Recent primary click on a conversation row (outside interactive controls).
+      let lastRowClick = null;
+      // Last conversation sent to 'open', to dedupe capture click #2 + native dblclick.
+      let lastOpenKey = null;
+      let lastOpenAt = 0;
 
       // --- Startup ---
       document.documentElement.classList.add(LOOK);

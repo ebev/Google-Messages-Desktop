@@ -720,3 +720,115 @@ test('a reply to one of two identically named conversations carries that row hre
         href: '/web/conversations/group',
     });
 });
+
+// --- Double-clicking a thread to open it in Messages ---
+
+function clickEvent(p, target, init = {}) {
+    const evt = new p.window.MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        detail: 1,
+        screenX: 120,
+        screenY: 155,
+        ...init,
+    });
+    target.dispatchEvent(evt);
+    return evt;
+}
+
+test('double-clicking an unselected row opens it even when click #2 lands on a shifted control', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Alice', snippet: 'hi', time: '1 min', unread: true, canReply: true, href: '/web/conversations/alice' },
+            { title: 'Bob', snippet: 'yo', time: '2 min', unread: false, canReply: true, href: '/web/conversations/bob' },
+        ],
+    });
+    t.after(p.close);
+    // Click #1 selects Bob and rebuilds #list synchronously.
+    clickEvent(p, p.cards()[1], { detail: 1, screenX: 120, screenY: 155 });
+    assert.ok(p.cards()[1].classList.contains('selected'));
+    // Click #2 lands on a shifted button (e.g. quick action) or input at the same screen coords.
+    const quickBtn = [...p.document.querySelectorAll('.reply-actions button')].find((b) => b.textContent === '👍');
+    const second = clickEvent(p, quickBtn, { detail: 2, screenX: 120, screenY: 155 });
+    assert.equal(second.defaultPrevented, true);
+    assert.deepEqual(p.sent('popover_action'), [
+        { title: 'Bob', action: 'open', text: '', href: '/web/conversations/bob' },
+    ]);
+});
+
+test('double-clicking an unselected row does not switch selection or fire a shifted row', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    clickEvent(p, p.cards()[1], { detail: 1, screenX: 120, screenY: 155 });
+    assert.ok(p.cards()[1].classList.contains('selected'));
+    clickEvent(p, p.cards()[0], { detail: 2, screenX: 120, screenY: 155 });
+    assert.ok(p.cards()[1].classList.contains('selected'));
+    assert.deepEqual(p.sent('popover_action'), [
+        { title: 'Bob', action: 'open', text: '' },
+    ]);
+});
+
+test('fast second click with detail 1 at the same coordinates opens the clicked row once', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    clickEvent(p, p.cards()[1], { detail: 1, screenX: 120, screenY: 155 });
+    clickEvent(p, p.input(), { detail: 1, screenX: 120, screenY: 155 });
+    // A subsequent native dblclick must be deduplicated.
+    p.cards()[1].dispatchEvent(new p.window.MouseEvent('dblclick', { bubbles: true }));
+    assert.deepEqual(p.sent('popover_action'), [
+        { title: 'Bob', action: 'open', text: '' },
+    ]);
+});
+
+test('double-clicking an already-selected row header sends open once across click(detail:2) and dblclick', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    const name = p.cards()[0].querySelector('.name');
+    clickEvent(p, name, { detail: 1, screenX: 90, screenY: 45 });
+    clickEvent(p, name, { detail: 2, screenX: 90, screenY: 45 });
+    name.dispatchEvent(new p.window.MouseEvent('dblclick', { bubbles: true }));
+    assert.deepEqual(p.sent('popover_action'), [
+        { title: 'Alice', action: 'open', text: '' },
+    ]);
+});
+
+test('double-clicking inside the reply input or buttons does not open the conversation', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    const input = p.input();
+    clickEvent(p, input, { detail: 1, screenX: 100, screenY: 100 });
+    clickEvent(p, input, { detail: 2, screenX: 100, screenY: 100 });
+    input.dispatchEvent(new p.window.MouseEvent('dblclick', { bubbles: true }));
+
+    const quickBtn = [...p.document.querySelectorAll('.reply-actions button')].find((b) => b.textContent === '👍');
+    quickBtn.dispatchEvent(new p.window.MouseEvent('dblclick', { bubbles: true }));
+
+    assert.deepEqual(p.sent('popover_action'), []);
+});
+
+test('clicking two different rows quickly at different coordinates selects the second row without opening', async (t) => {
+    const p = await loadPopover();
+    t.after(p.close);
+    clickEvent(p, p.cards()[1], { detail: 1, screenX: 120, screenY: 155 });
+    assert.ok(p.cards()[1].classList.contains('selected'));
+    clickEvent(p, p.cards()[0], { detail: 1, screenX: 120, screenY: 40 });
+    assert.ok(p.cards()[0].classList.contains('selected'));
+    assert.deepEqual(p.sent('popover_action'), []);
+});
+
+test('double-clicking one of two identically named conversations sends that row href', async (t) => {
+    const p = await loadPopover({
+        conversations: [
+            { title: 'Aylin', snippet: 'one', time: '1 min', unread: false, canReply: true, href: '/web/conversations/dm' },
+            { title: 'Aylin', snippet: 'group', time: '2 min', unread: false, canReply: true, href: '/web/conversations/group' },
+        ],
+    });
+    t.after(p.close);
+    clickEvent(p, p.cards()[1], { detail: 1, screenX: 120, screenY: 155 });
+    clickEvent(p, p.cards()[1].querySelector('.name'), { detail: 2, screenX: 120, screenY: 155 });
+    assert.deepEqual(p.sent('popover_action'), [
+        { title: 'Aylin', action: 'open', text: '', href: '/web/conversations/group' },
+    ]);
+});
+
